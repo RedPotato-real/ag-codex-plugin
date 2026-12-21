@@ -21774,11 +21774,36 @@ function classifyExecutable(filePath) {
   if (ext === ".exe") return "exe";
   return "bin";
 }
+function unwrapNpmCmdShim(cmdPath) {
+  try {
+    const content = fs.readFileSync(cmdPath, "utf8");
+    const match = content.match(/"%(?:~?dp0)%?[\\/]+([^"]+\.(?:c?m?js))"/i);
+    if (!match) return null;
+    const scriptPath = path.resolve(path.dirname(cmdPath), match[1]);
+    if (fs.existsSync(scriptPath)) {
+      return {
+        executable: process.execPath,
+        prefixArgs: [scriptPath],
+        kind: "node-script"
+      };
+    }
+  } catch {
+  }
+  return null;
+}
+function makeResolved(filePath) {
+  const kind = classifyExecutable(filePath);
+  if (kind === "cmd") {
+    const unwrapped = unwrapNpmCmdShim(filePath);
+    if (unwrapped) return unwrapped;
+  }
+  return { executable: filePath, prefixArgs: [], kind };
+}
 function resolveCodexCommand(hint) {
   if (path.isAbsolute(hint) || hint.includes("/") || hint.includes("\\")) {
     const resolved = path.resolve(hint);
     if (fs.existsSync(resolved)) {
-      return { executable: resolved, kind: classifyExecutable(resolved) };
+      return makeResolved(resolved);
     }
     return null;
   }
@@ -21799,7 +21824,7 @@ function resolveCodexCommand(hint) {
       };
       candidates.sort((a, b) => rank(a) - rank(b));
       if (candidates.length > 0) {
-        return { executable: candidates[0], kind: classifyExecutable(candidates[0]) };
+        return makeResolved(candidates[0]);
       }
     } catch {
       return null;
@@ -21809,7 +21834,7 @@ function resolveCodexCommand(hint) {
       const output = execFileSync("which", [hint], { encoding: "utf8", timeout: 5e3 });
       const first = output.split(/\r?\n/)[0]?.trim();
       if (first && fs.existsSync(first)) {
-        return { executable: first, kind: "bin" };
+        return { executable: first, prefixArgs: [], kind: "bin" };
       }
     } catch {
       return null;
@@ -22050,26 +22075,27 @@ import fs3 from "node:fs";
 import { spawn } from "node:child_process";
 function escapeCmdArg(arg) {
   if (/^[a-zA-Z0-9._:=/-]+$/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '""')}"`;
+  return `"${arg.replace(/"/g, '\\"')}"`;
 }
 function spawnCodexProcess(resolved, args, cwd) {
+  const fullArgs = [...resolved.prefixArgs, ...args];
   if (resolved.kind === "ps1") {
     return spawn(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", resolved.executable, ...args],
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", resolved.executable, ...fullArgs],
       { cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }
     );
   }
   if (resolved.kind === "cmd") {
-    const cmdLine = [escapeCmdArg(resolved.executable), ...args.map(escapeCmdArg)].join(" ");
-    return spawn("cmd.exe", ["/d", "/s", "/c", cmdLine], {
+    const inner = [escapeCmdArg(resolved.executable), ...fullArgs.map(escapeCmdArg)].join(" ");
+    return spawn("cmd.exe", ["/d", "/s", "/c", `"${inner}"`], {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       windowsVerbatimArguments: true
     });
   }
-  return spawn(resolved.executable, args, {
+  return spawn(resolved.executable, fullArgs, {
     cwd,
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
@@ -22319,7 +22345,7 @@ function getGitDiffSummary(cwd) {
       windowsHide: true,
       timeout: 5e3
     });
-    const changedFiles = statusOut.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => line.slice(3).trim()).slice(0, 100);
+    const changedFiles = statusOut.split(/\r?\n/).filter((line) => line.trim().length > 0).map((line) => line.slice(3).trim()).slice(0, 100);
     const statOut = execFileSync2("git", ["diff", "--stat"], {
       cwd,
       encoding: "utf8",
@@ -22666,19 +22692,20 @@ function handleError(err) {
 }
 function escapeCmdArg2(arg) {
   if (/^[a-zA-Z0-9._:=/-]+$/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '""')}"`;
+  return `"${arg.replace(/"/g, '\\"')}"`;
 }
 function runQuickCodex(resolved, args) {
+  const fullArgs = [...resolved.prefixArgs, ...args];
   if (resolved.kind === "ps1") {
     return execFileSync3(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", resolved.executable, ...args],
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", resolved.executable, ...fullArgs],
       { encoding: "utf8", windowsHide: true, timeout: 1e4 }
     ).trim();
   }
   if (resolved.kind === "cmd") {
-    const cmdLine = [escapeCmdArg2(resolved.executable), ...args.map(escapeCmdArg2)].join(" ");
-    const res = spawnSync("cmd.exe", ["/d", "/s", "/c", cmdLine], {
+    const inner = [escapeCmdArg2(resolved.executable), ...fullArgs.map(escapeCmdArg2)].join(" ");
+    const res = spawnSync("cmd.exe", ["/d", "/s", "/c", `"${inner}"`], {
       encoding: "utf8",
       windowsHide: true,
       timeout: 1e4,
@@ -22690,7 +22717,7 @@ function runQuickCodex(resolved, args) {
     }
     return (res.stdout || "").trim();
   }
-  return execFileSync3(resolved.executable, args, {
+  return execFileSync3(resolved.executable, fullArgs, {
     encoding: "utf8",
     windowsHide: true,
     timeout: 1e4,
@@ -22735,6 +22762,7 @@ server.tool(
     return jsonResult({
       installed: true,
       binary_path: resolved.executable,
+      prefix_args: resolved.prefixArgs,
       binary_kind: resolved.kind,
       version: version2,
       exec_flags_compatible: execHelpOk,

@@ -39,20 +39,21 @@ function handleError(err: unknown) {
 
 function escapeCmdArg(arg: string): string {
   if (/^[a-zA-Z0-9._:=/-]+$/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '""')}"`;
+  return `"${arg.replace(/"/g, '\\"')}"`;
 }
 
 function runQuickCodex(resolved: ResolvedCodexCommand, args: string[]): string {
+  const fullArgs = [...resolved.prefixArgs, ...args];
   if (resolved.kind === "ps1") {
     return execFileSync(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", resolved.executable, ...args],
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", resolved.executable, ...fullArgs],
       { encoding: "utf8", windowsHide: true, timeout: 10000 }
     ).trim();
   }
   if (resolved.kind === "cmd") {
-    const cmdLine = [escapeCmdArg(resolved.executable), ...args.map(escapeCmdArg)].join(" ");
-    const res = spawnSync("cmd.exe", ["/d", "/s", "/c", cmdLine], {
+    const inner = [escapeCmdArg(resolved.executable), ...fullArgs.map(escapeCmdArg)].join(" ");
+    const res = spawnSync("cmd.exe", ["/d", "/s", "/c", `"${inner}"`], {
       encoding: "utf8",
       windowsHide: true,
       timeout: 10000,
@@ -64,7 +65,7 @@ function runQuickCodex(resolved: ResolvedCodexCommand, args: string[]): string {
     }
     return (res.stdout || "").trim();
   }
-  return execFileSync(resolved.executable, args, {
+  return execFileSync(resolved.executable, fullArgs, {
     encoding: "utf8",
     windowsHide: true,
     timeout: 10000,
@@ -113,6 +114,7 @@ server.tool(
     return jsonResult({
       installed: true,
       binary_path: resolved.executable,
+      prefix_args: resolved.prefixArgs,
       binary_kind: resolved.kind,
       version,
       exec_flags_compatible: execHelpOk,

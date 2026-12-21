@@ -17,7 +17,8 @@ export interface RuntimeConfig {
 
 export interface ResolvedCodexCommand {
   executable: string;
-  kind: "exe" | "ps1" | "cmd" | "bin";
+  prefixArgs: string[];
+  kind: "exe" | "node-script" | "ps1" | "cmd" | "bin";
 }
 
 export function loadConfig(): RuntimeConfig {
@@ -228,11 +229,39 @@ function classifyExecutable(filePath: string): ResolvedCodexCommand["kind"] {
   return "bin";
 }
 
+function unwrapNpmCmdShim(cmdPath: string): ResolvedCodexCommand | null {
+  try {
+    const content = fs.readFileSync(cmdPath, "utf8");
+    const match = content.match(/"%(?:~?dp0)%?[\\/]+([^"]+\.(?:c?m?js))"/i);
+    if (!match) return null;
+    const scriptPath = path.resolve(path.dirname(cmdPath), match[1]);
+    if (fs.existsSync(scriptPath)) {
+      return {
+        executable: process.execPath,
+        prefixArgs: [scriptPath],
+        kind: "node-script",
+      };
+    }
+  } catch {
+    // Fall back to executing the .cmd directly.
+  }
+  return null;
+}
+
+function makeResolved(filePath: string): ResolvedCodexCommand {
+  const kind = classifyExecutable(filePath);
+  if (kind === "cmd") {
+    const unwrapped = unwrapNpmCmdShim(filePath);
+    if (unwrapped) return unwrapped;
+  }
+  return { executable: filePath, prefixArgs: [], kind };
+}
+
 export function resolveCodexCommand(hint: string): ResolvedCodexCommand | null {
   if (path.isAbsolute(hint) || hint.includes("/") || hint.includes("\\")) {
     const resolved = path.resolve(hint);
     if (fs.existsSync(resolved)) {
-      return { executable: resolved, kind: classifyExecutable(resolved) };
+      return makeResolved(resolved);
     }
     return null;
   }
@@ -259,7 +288,7 @@ export function resolveCodexCommand(hint: string): ResolvedCodexCommand | null {
       };
       candidates.sort((a, b) => rank(a) - rank(b));
       if (candidates.length > 0) {
-        return { executable: candidates[0], kind: classifyExecutable(candidates[0]) };
+        return makeResolved(candidates[0]);
       }
     } catch {
       return null;
@@ -269,7 +298,7 @@ export function resolveCodexCommand(hint: string): ResolvedCodexCommand | null {
       const output = execFileSync("which", [hint], { encoding: "utf8", timeout: 5000 });
       const first = output.split(/\r?\n/)[0]?.trim();
       if (first && fs.existsSync(first)) {
-        return { executable: first, kind: "bin" };
+        return { executable: first, prefixArgs: [], kind: "bin" };
       }
     } catch {
       return null;

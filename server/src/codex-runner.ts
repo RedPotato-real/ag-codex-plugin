@@ -31,7 +31,7 @@ export interface RunningCodexHandle {
 
 function escapeCmdArg(arg: string): string {
   if (/^[a-zA-Z0-9._:=/-]+$/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '""')}"`;
+  return `"${arg.replace(/"/g, '\\"')}"`;
 }
 
 function spawnCodexProcess(
@@ -39,23 +39,24 @@ function spawnCodexProcess(
   args: string[],
   cwd: string
 ): ChildProcess {
+  const fullArgs = [...resolved.prefixArgs, ...args];
   if (resolved.kind === "ps1") {
     return spawn(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", resolved.executable, ...args],
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", resolved.executable, ...fullArgs],
       { cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }
     );
   }
   if (resolved.kind === "cmd") {
-    const cmdLine = [escapeCmdArg(resolved.executable), ...args.map(escapeCmdArg)].join(" ");
-    return spawn("cmd.exe", ["/d", "/s", "/c", cmdLine], {
+    const inner = [escapeCmdArg(resolved.executable), ...fullArgs.map(escapeCmdArg)].join(" ");
+    return spawn("cmd.exe", ["/d", "/s", "/c", `"${inner}"`], {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       windowsVerbatimArguments: true,
     });
   }
-  return spawn(resolved.executable, args, {
+  return spawn(resolved.executable, fullArgs, {
     cwd,
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,

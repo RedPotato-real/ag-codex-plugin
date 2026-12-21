@@ -71,8 +71,7 @@ function getGitDiffSummary(cwd: string): { changedFiles: string[]; diffStat: str
     });
     const changedFiles = statusOut
       .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean)
+      .filter((line) => line.trim().length > 0)
       .map((line) => line.slice(3).trim())
       .slice(0, 100);
 
