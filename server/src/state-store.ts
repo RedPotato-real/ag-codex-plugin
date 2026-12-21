@@ -51,6 +51,17 @@ export interface ProjectTaskIndexEntry {
   updated_at: string;
 }
 
+export interface GlobalTaskIndexEntry extends ProjectTaskIndexEntry {
+  cwd: string;
+}
+
+export interface LogChunkResult {
+  chunk: string;
+  next_offset: number;
+  total_bytes: number;
+  truncated: boolean;
+}
+
 interface ProjectIndexFile {
   cwd: string;
   tasks: ProjectTaskIndexEntry[];
@@ -97,6 +108,10 @@ export class StateStore {
 
   private indexPath(cwd: string): string {
     return path.join(this.projectDir(cwd), "index.json");
+  }
+
+  private globalRecentPath(): string {
+    return path.join(this.config.stateDir, "recent.json");
   }
 
   taskDir(cwd: string, taskId: string): string {
@@ -207,6 +222,50 @@ export class StateStore {
     return idx.tasks.slice(0, Math.max(1, limit));
   }
 
+  listRecentTasks(limit = 20): GlobalTaskIndexEntry[] {
+    const file = this.globalRecentPath();
+    if (!fs.existsSync(file)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as GlobalTaskIndexEntry[];
+      if (!Array.isArray(parsed)) return [];
+      return parsed.slice(0, Math.max(1, limit));
+    } catch {
+      return [];
+    }
+  }
+
+  readLogChunk(cwd: string, taskId: string, byteOffset = 0, maxBytes = 65536): LogChunkResult {
+    const file = this.logPath(cwd, taskId);
+    if (!fs.existsSync(file)) {
+      return { chunk: "", next_offset: 0, total_bytes: 0, truncated: false };
+    }
+    try {
+      const stat = fs.statSync(file);
+      const total = stat.size;
+      const safeOffset = Math.max(0, Math.min(byteOffset, total));
+      const available = total - safeOffset;
+      if (available <= 0) {
+        return { chunk: "", next_offset: total, total_bytes: total, truncated: false };
+      }
+      const toRead = Math.min(available, maxBytes);
+      const buf = Buffer.allocUnsafe(toRead);
+      const fd = fs.openSync(file, "r");
+      try {
+        const bytesRead = fs.readSync(fd, buf, 0, toRead, safeOffset);
+        return {
+          chunk: buf.subarray(0, bytesRead).toString("utf8"),
+          next_offset: safeOffset + bytesRead,
+          total_bytes: total,
+          truncated: safeOffset + bytesRead < total,
+        };
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return { chunk: "", next_offset: byteOffset, total_bytes: byteOffset, truncated: false };
+    }
+  }
+
   findTaskByThreadId(cwd: string, threadId: string): TaskMeta | null {
     const idx = this.readIndex(cwd);
     const match = idx.tasks.find((t) => t.thread_id === threadId);
@@ -245,6 +304,20 @@ export class StateStore {
     const file = this.indexPath(meta.cwd);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(idx, null, 2), "utf8");
+    this.upsertGlobalRecent({ ...entry, cwd: meta.cwd });
+  }
+
+  private upsertGlobalRecent(entry: GlobalTaskIndexEntry): void {
+    const existing = this.listRecentTasks(50);
+    const filtered = existing.filter(
+      (item) => !(item.task_id === entry.task_id && normalizeForCompare(item.cwd) === normalizeForCompare(entry.cwd))
+    );
+    filtered.unshift(entry);
+    filtered.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    const trimmed = filtered.slice(0, 30);
+    const file = this.globalRecentPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(trimmed, null, 2), "utf8");
   }
 
   private pruneOldTasks(cwd: string): void {

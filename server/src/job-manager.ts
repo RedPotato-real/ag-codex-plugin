@@ -10,8 +10,47 @@ import {
   type ReasoningEffort,
   type RuntimeConfig,
 } from "./security.js";
-import { startCodexProcess, type RunningCodexHandle } from "./codex-runner.js";
-import { StateStore, type TaskMeta, type TaskStatus } from "./state-store.js";
+import {
+  startCodexProcess,
+  type RunningCodexHandle,
+  type StructuredEvent,
+} from "./codex-runner.js";
+import { StateStore, type GlobalTaskIndexEntry, type TaskMeta, type TaskStatus } from "./state-store.js";
+
+export interface ActiveJobSummary {
+  job_id: string;
+  task_id: string;
+  title: string;
+  cwd: string;
+  profile: PermissionProfile;
+  round: number;
+  status: "running" | TaskStatus;
+  thread_id: string | null;
+  duration_sec: number;
+  started_at: string;
+}
+
+export interface AppPollSnapshot {
+  found: boolean;
+  status: "running" | TaskStatus | "idle";
+  task_id: string | null;
+  job_id: string | null;
+  title: string | null;
+  cwd: string | null;
+  profile: PermissionProfile | null;
+  round: number | null;
+  thread_id: string | null;
+  duration_sec: number;
+  summary: string;
+  changed_files: string[];
+  git_diff_stat: string | null;
+  error_kind: string | null;
+  log_path: string | null;
+  events: StructuredEvent[];
+  log_chunk: string;
+  log_next_offset: number;
+  log_total_bytes: number;
+}
 
 export interface JobResponse {
   status: "running" | TaskStatus;
@@ -32,6 +71,7 @@ export interface JobResponse {
 interface ActiveJob {
   jobId: string;
   taskId: string;
+  title: string;
   cwd: string;
   round: number;
   profile: PermissionProfile;
@@ -366,6 +406,7 @@ export class JobManager {
     const job: ActiveJob = {
       jobId: params.jobId,
       taskId: params.meta.task_id,
+      title: params.meta.title,
       cwd: params.meta.cwd,
       round: params.meta.round,
       profile: params.meta.profile,
@@ -454,6 +495,164 @@ export class JobManager {
       git_diff_stat: null,
       error_kind: "cancelled",
       log_path: this.store.logPath(job.cwd, job.taskId),
+    };
+  }
+
+  listActiveJobs(cwdFilter?: string): ActiveJobSummary[] {
+    const normFilter = cwdFilter ? normalizeForCompare(cwdFilter) : null;
+    const out: ActiveJobSummary[] = [];
+    for (const job of this.jobs.values()) {
+      if (job.finalResponse) continue;
+      if (normFilter && normalizeForCompare(job.cwd) !== normFilter) continue;
+      out.push({
+        job_id: job.jobId,
+        task_id: job.taskId,
+        title: job.title,
+        cwd: job.cwd,
+        profile: job.profile,
+        round: job.round,
+        status: "running",
+        thread_id: job.handle.getThreadId(),
+        duration_sec: Math.round(((Date.now() - job.startedAt) / 1000) * 10) / 10,
+        started_at: new Date(job.startedAt).toISOString(),
+      });
+    }
+    out.sort((a, b) => b.started_at.localeCompare(a.started_at));
+    return out;
+  }
+
+  getDashboard(cwdFilter?: string, limit = 20): {
+    active_jobs: ActiveJobSummary[];
+    recent_tasks: GlobalTaskIndexEntry[];
+  } {
+    const active = this.listActiveJobs(cwdFilter);
+    const recent = cwdFilter
+      ? this.store.listTasks(cwdFilter, limit).map((t) => ({ ...t, cwd: cwdFilter }))
+      : this.store.listRecentTasks(limit);
+    return { active_jobs: active, recent_tasks: recent };
+  }
+
+  pollForApp(params: {
+    jobId?: string;
+    cwd?: string;
+    taskId?: string;
+    logOffset?: number;
+  }): AppPollSnapshot {
+    let job: ActiveJob | undefined;
+    if (params.jobId) {
+      job = this.jobs.get(params.jobId);
+    }
+    if (!job && params.cwd && params.taskId) {
+      for (const candidate of this.jobs.values()) {
+        if (
+          candidate.taskId === params.taskId &&
+          normalizeForCompare(candidate.cwd) === normalizeForCompare(params.cwd)
+        ) {
+          job = candidate;
+        }
+      }
+    }
+    if (!job && !params.taskId) {
+      for (const candidate of this.jobs.values()) {
+        if (!candidate.finalResponse) {
+          job = candidate;
+          break;
+        }
+      }
+    }
+
+    if (job) {
+      const logChunk = this.store.readLogChunk(job.cwd, job.taskId, params.logOffset ?? 0);
+      const fin = job.finalResponse;
+      return {
+        found: true,
+        status: fin ? fin.status : "running",
+        task_id: job.taskId,
+        job_id: job.jobId,
+        title: job.title,
+        cwd: job.cwd,
+        profile: job.profile,
+        round: job.round,
+        thread_id: fin ? fin.thread_id : job.handle.getThreadId(),
+        duration_sec: fin
+          ? fin.duration_sec
+          : Math.round(((Date.now() - job.startedAt) / 1000) * 10) / 10,
+        summary: fin ? fin.summary : "Running...",
+        changed_files: fin ? fin.changed_files : [],
+        git_diff_stat: fin ? fin.git_diff_stat : null,
+        error_kind: fin ? fin.error_kind : null,
+        log_path: this.store.logPath(job.cwd, job.taskId),
+        events: job.handle.getStructuredEvents(80),
+        log_chunk: logChunk.chunk,
+        log_next_offset: logChunk.next_offset,
+        log_total_bytes: logChunk.total_bytes,
+      };
+    }
+
+    let targetCwd = params.cwd;
+    let targetTaskId = params.taskId;
+    if (!targetTaskId) {
+      const recent = this.store.listRecentTasks(1)[0];
+      if (recent) {
+        targetCwd = recent.cwd;
+        targetTaskId = recent.task_id;
+      }
+    }
+
+    if (targetCwd && targetTaskId) {
+      const meta = this.store.readMeta(targetCwd, targetTaskId);
+      if (meta) {
+        const rounds = this.store.readRounds(targetCwd, targetTaskId);
+        const lastRound = rounds[rounds.length - 1];
+        const logChunk = this.store.readLogChunk(targetCwd, targetTaskId, params.logOffset ?? 0);
+        return {
+          found: true,
+          status: meta.status,
+          task_id: meta.task_id,
+          job_id: meta.active_job_id ?? lastRound?.job_id ?? null,
+          title: meta.title,
+          cwd: meta.cwd,
+          profile: meta.profile,
+          round: meta.round,
+          thread_id: meta.thread_id,
+          duration_sec: lastRound?.duration_sec ?? 0,
+          summary: lastRound?.summary ?? "",
+          changed_files: lastRound?.changed_files ?? [],
+          git_diff_stat: lastRound?.git_diff_stat ?? null,
+          error_kind: lastRound?.error_kind ?? null,
+          log_path: this.store.logPath(targetCwd, targetTaskId),
+          events: rounds.map((r) => ({
+            ts: r.ts,
+            kind: r.status === "completed" ? "message" : "system",
+            text: `Round ${r.round} (${r.type}) ${r.status} in ${r.duration_sec}s: ${r.summary.slice(0, 180)}`,
+          })),
+          log_chunk: logChunk.chunk,
+          log_next_offset: logChunk.next_offset,
+          log_total_bytes: logChunk.total_bytes,
+        };
+      }
+    }
+
+    return {
+      found: false,
+      status: "idle",
+      task_id: null,
+      job_id: null,
+      title: null,
+      cwd: null,
+      profile: null,
+      round: null,
+      thread_id: null,
+      duration_sec: 0,
+      summary: "No Codex tasks yet.",
+      changed_files: [],
+      git_diff_stat: null,
+      error_kind: null,
+      log_path: null,
+      events: [],
+      log_chunk: "",
+      log_next_offset: 0,
+      log_total_bytes: 0,
     };
   }
 }

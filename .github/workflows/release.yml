@@ -23,12 +23,12 @@ jobs:
           cache: npm
           cache-dependency-path: server/package-lock.json
 
-      - name: Install, typecheck, and build
+      - name: Install, build, and typecheck
         working-directory: server
         run: |
           npm ci
-          npm run typecheck
           npm run build
+          npm run typecheck
 
       - name: Package plugin zip
         run: |

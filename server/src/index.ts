@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -12,6 +13,10 @@ import {
 } from "./security.js";
 import { StateStore } from "./state-store.js";
 import { JobManager } from "./job-manager.js";
+import { MONITOR_HTML } from "./generated/monitor-html.js";
+
+const MONITOR_URI = "ui://codex-delegate/monitor.html";
+const MONITOR_MIME = "text/html;profile=mcp-app";
 
 const config = loadConfig();
 const store = new StateStore(config);
@@ -75,8 +80,224 @@ function runQuickCodex(resolved: ResolvedCodexCommand, args: string[]): string {
 
 const server = new McpServer({
   name: "codex-delegate-mcp",
-  version: "0.1.0",
+  version: "0.2.0",
 });
+
+function loadMonitorHtml(): string {
+  const overridePath = (process.env.CODEX_DELEGATE_APP_HTML ?? "").trim();
+  if (overridePath && fs.existsSync(overridePath)) {
+    return fs.readFileSync(overridePath, "utf8");
+  }
+  return MONITOR_HTML;
+}
+
+server.registerResource(
+  "codex-monitor-ui",
+  MONITOR_URI,
+  {
+    title: "Codex Monitor",
+    description: "Interactive real-time monitor for Codex Delegate jobs, logs, and diffs.",
+    mimeType: MONITOR_MIME,
+    _meta: {
+      ui: {
+        prefersBorder: false,
+      },
+    },
+  },
+  async () => ({
+    contents: [
+      {
+        uri: MONITOR_URI,
+        mimeType: MONITOR_MIME,
+        text: loadMonitorHtml(),
+      },
+    ],
+  })
+);
+
+server.registerTool(
+  "codex_open_monitor",
+  {
+    title: "Codex Monitor",
+    description:
+      "Open or update the interactive Codex Monitor UI in the side pane (or global sidebar) to inspect live Codex execution, changed files, spec, and raw logs.",
+    inputSchema: {
+      cwd: z.string().optional().describe("Optional workspace absolute path to focus."),
+      task_id: z.string().optional().describe("Optional task_id to focus."),
+      job_id: z.string().optional().describe("Optional running job_id to focus."),
+    },
+    _meta: {
+      ui: {
+        resourceUri: MONITOR_URI,
+      },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "Codex Monitor", hideFloatingComposer: true },
+          { type: "global", title: "Codex Monitor" },
+        ],
+      },
+    },
+  },
+  async (input) => {
+    try {
+      const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, config, "cwd") : undefined;
+      const dashboard = manager.getDashboard(safeCwd, 20);
+      const snapshot = manager.pollForApp({
+        jobId: input.job_id,
+        cwd: safeCwd,
+        taskId: input.task_id,
+        logOffset: 0,
+      });
+      const payload = {
+        active_jobs: dashboard.active_jobs,
+        recent_tasks: dashboard.recent_tasks,
+        snapshot,
+      };
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                opened: true,
+                active_count: dashboard.active_jobs.length,
+                focused_task_id: snapshot.task_id,
+                focused_status: snapshot.status,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        structuredContent: payload,
+      };
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
+server.registerTool(
+  "app_get_dashboard",
+  {
+    title: "Get Monitor Dashboard",
+    description: "App-only tool: fetch active running Codex jobs and recent tasks.",
+    inputSchema: {
+      cwd: z.string().optional(),
+      limit: z.number().min(1).max(30).optional(),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async (input) => {
+    try {
+      const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, config, "cwd") : undefined;
+      const dashboard = manager.getDashboard(safeCwd, input.limit ?? 20);
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(dashboard) }],
+        structuredContent: dashboard,
+      };
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
+server.registerTool(
+  "app_poll_job",
+  {
+    title: "Poll Codex Job",
+    description: "App-only tool: incrementally poll live status, events, and raw log chunk.",
+    inputSchema: {
+      job_id: z.string().optional(),
+      cwd: z.string().optional(),
+      task_id: z.string().optional(),
+      log_offset: z.number().min(0).optional(),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async (input) => {
+    try {
+      const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, config, "cwd") : undefined;
+      const snapshot = manager.pollForApp({
+        jobId: input.job_id,
+        cwd: safeCwd,
+        taskId: input.task_id,
+        logOffset: input.log_offset ?? 0,
+      });
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
+        structuredContent: snapshot as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
+server.registerTool(
+  "app_get_task_detail",
+  {
+    title: "Get Task Detail",
+    description: "App-only tool: read spec.md and round summaries for a persisted task.",
+    inputSchema: {
+      cwd: z.string(),
+      task_id: z.string(),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async (input) => {
+    try {
+      const cwd = validateDirectoryPath(input.cwd, config, "cwd");
+      const meta = store.readMeta(cwd, input.task_id);
+      if (!meta) {
+        return jsonResult({ error_kind: "not_found", message: `Task not found: ${input.task_id}` }, true);
+      }
+      const detail = {
+        meta,
+        spec_markdown: store.readSpec(cwd, input.task_id),
+        rounds: store.readRounds(cwd, input.task_id),
+        log_path: store.logPath(cwd, input.task_id),
+      };
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(detail) }],
+        structuredContent: detail,
+      };
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
+server.registerTool(
+  "app_cancel_job",
+  {
+    title: "Cancel Codex Job",
+    description: "App-only tool: cancel a running Codex job from the monitor UI.",
+    inputSchema: {
+      job_id: z.string(),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async (input) => {
+    try {
+      const result = await manager.cancelJob(input.job_id);
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(result) }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
 
 server.tool(
   "codex_check_env",

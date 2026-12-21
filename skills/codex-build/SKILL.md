@@ -36,7 +36,8 @@ Use [spec-template.md](./references/spec-template.md) to write a concrete, unamb
    - `title`: short readable slug (for `codex_run`).
    - `spec_markdown` / `feedback_markdown`: the full structured markdown.
    - `profile`: `"edit"` (or approved `"extended"`).
-3. If the tool returns `status: "running"`, poll with `codex_job_status(job_id, wait_seconds: 30)` until a terminal status is returned. If a job hangs or drifts badly, call `codex_cancel_job(job_id)`.
+   - For typical multi-step coding tasks, pass `wait_seconds: 0` (or rely on the 30s default) and **immediately call `codex_open_monitor(cwd, task_id, job_id)`** whenever a task starts in the background or returns `status: "running"`, so the user can watch live Codex activity in the side pane.
+3. If the tool returns `status: "running"`, poll with `codex_job_status(job_id, wait_seconds: 30)` until a terminal status is returned, briefly reporting progress if multiple polls occur. If a job hangs or drifts badly, call `codex_cancel_job(job_id)`.
 
 ## Step 5: Independent Verification
 Do **not** trust Codex's summary blindly:

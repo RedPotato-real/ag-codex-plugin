@@ -21,11 +21,18 @@ export interface CodexRunResult {
   durationSec: number;
 }
 
+export interface StructuredEvent {
+  ts: string;
+  kind: "thread" | "command" | "message" | "stderr" | "system" | "event";
+  text: string;
+}
+
 export interface RunningCodexHandle {
   pid: number | undefined;
   promise: Promise<CodexRunResult>;
   cancel: () => void;
   getRecentEvents: (tailLines: number) => string[];
+  getStructuredEvents: (tailLines: number) => StructuredEvent[];
   getThreadId: () => string | null;
 }
 
@@ -155,24 +162,24 @@ function classifyError(
   return "cli_error";
 }
 
-function summarizeEvent(obj: Record<string, unknown>): string | null {
+function summarizeEvent(obj: Record<string, unknown>): { kind: StructuredEvent["kind"]; text: string } | null {
   const type = typeof obj.type === "string" ? obj.type : null;
   if (!type) return null;
   if (type === "thread.started") {
-    return `thread.started: ${extractThreadId(obj) ?? "unknown"}`;
+    return { kind: "thread", text: `thread.started: ${extractThreadId(obj) ?? "unknown"}` };
   }
   if (obj.item && typeof obj.item === "object") {
     const item = obj.item as Record<string, unknown>;
     const itemType = typeof item.type === "string" ? item.type : "item";
     if (itemType === "command_execution" && typeof item.command === "string") {
-      return `${type}: cmd ${item.command.slice(0, 120)}`;
+      return { kind: "command", text: `cmd: ${item.command.slice(0, 160)}` };
     }
     if (itemType === "agent_message" && typeof item.text === "string") {
-      return `${type}: ${item.text.replace(/\s+/g, " ").slice(0, 160)}`;
+      return { kind: "message", text: item.text.replace(/\s+/g, " ").slice(0, 220) };
     }
-    return `${type}: ${itemType}`;
+    return { kind: "event", text: `${type}: ${itemType}` };
   }
-  return type;
+  return { kind: "event", text: type };
 }
 
 export function startCodexProcess(params: {
@@ -195,14 +202,16 @@ export function startCodexProcess(params: {
   let lastTextFallback = "";
   let stdoutBuffer = "";
   let stderrBuffer = "";
-  const recentEvents: string[] = [];
+  const recentEvents: StructuredEvent[] = [];
   let timedOut = false;
   let cancelled = false;
 
-  const pushRecent = (line: string) => {
-    recentEvents.push(line);
-    if (recentEvents.length > 80) recentEvents.shift();
+  const pushRecent = (kind: StructuredEvent["kind"], text: string) => {
+    recentEvents.push({ ts: new Date().toISOString(), kind, text });
+    if (recentEvents.length > 120) recentEvents.shift();
   };
+
+  pushRecent("system", `Round ${params.round} started`);
 
   const handleStdoutLine = (line: string) => {
     const trimmed = line.trim();
@@ -217,10 +226,10 @@ export function startCodexProcess(params: {
       const text = extractTextFromEvent(parsed);
       if (text) lastTextFallback = text;
       const summary = summarizeEvent(parsed);
-      if (summary) pushRecent(summary);
+      if (summary) pushRecent(summary.kind, summary.text);
     } catch {
       lastTextFallback = lastTextFallback || trimmed.slice(0, 500);
-      pushRecent(trimmed.slice(0, 160));
+      pushRecent("event", trimmed.slice(0, 180));
     }
   };
 
@@ -244,19 +253,19 @@ export function startCodexProcess(params: {
       stderrBuffer = stderrBuffer.slice(-8192);
     }
     const line = text.trim();
-    if (line) pushRecent(`[stderr] ${line.slice(0, 160)}`);
+    if (line) pushRecent("stderr", line.slice(0, 200));
   });
 
   const timeoutHandle = setTimeout(() => {
     timedOut = true;
-    pushRecent(`Hard timeout reached (${params.hardTimeoutSec}s), terminating process tree.`);
+    pushRecent("system", `Hard timeout reached (${params.hardTimeoutSec}s), terminating process tree.`);
     killProcessTree(child.pid);
   }, params.hardTimeoutSec * 1000);
 
   const cancel = () => {
     if (cancelled) return;
     cancelled = true;
-    pushRecent("Cancelled by user/Antigravity.");
+    pushRecent("system", "Cancelled by user/Antigravity.");
     killProcessTree(child.pid);
   };
 
@@ -296,7 +305,14 @@ export function startCodexProcess(params: {
         summary = `${summary.slice(0, 4000)}\n...(truncated; see raw.log)`;
       }
 
-      const errorKind = classifyError(exitCode, timedOut, cancelled, stderrBuffer, recentEvents);
+      const errorKind = classifyError(
+        exitCode,
+        timedOut,
+        cancelled,
+        stderrBuffer,
+        recentEvents.map((e) => e.text)
+      );
+      pushRecent("system", `Round ${params.round} ended (exit=${exitCode ?? "null"}, ${durationSec}s)`);
       logStream.write(
         `\n=== ROUND ${params.round} ENDED exit=${exitCode} status=${errorKind ?? "ok"} duration=${durationSec}s ===\n`
       );
@@ -326,7 +342,9 @@ export function startCodexProcess(params: {
     pid: child.pid,
     promise,
     cancel,
-    getRecentEvents: (tailLines: number) => recentEvents.slice(-Math.max(1, tailLines)),
+    getRecentEvents: (tailLines: number) =>
+      recentEvents.slice(-Math.max(1, tailLines)).map((e) => e.text),
+    getStructuredEvents: (tailLines: number) => recentEvents.slice(-Math.max(1, tailLines)),
     getThreadId: () => threadId,
   };
 }

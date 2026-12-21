@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Codex Monitor</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span id="status-pill" class="pill pill-idle"><span class="dot"></span><span id="status-text">Idle</span></span>
+        <h1 id="task-title" class="task-title">Codex Monitor</h1>
+        <span id="profile-badge" class="badge hidden"></span>
+        <span id="round-badge" class="badge hidden"></span>
+      </div>
+      <div class="topbar-right">
+        <span id="timer-text" class="mono muted">0.0s</span>
+        <button id="btn-copy-thread" class="btn btn-secondary hidden" title="Copy thread_id">Copy Thread</button>
+        <button id="btn-cancel" class="btn btn-danger hidden">Cancel</button>
+        <button id="btn-refresh" class="btn btn-secondary" title="Refresh">Refresh</button>
+      </div>
+    </header>
+
+    <div class="workspace-meta" id="workspace-meta">
+      <span id="cwd-text" class="mono muted">No active task selected</span>
+      <span id="error-badge" class="badge badge-danger hidden"></span>
+    </div>
+
+    <div class="main-grid">
+      <aside class="sidebar">
+        <div class="sidebar-section">
+          <div class="section-header">Running (<span id="running-count">0</span>)</div>
+          <div id="running-list" class="task-list"></div>
+        </div>
+        <div class="sidebar-section">
+          <div class="section-header">Recent Tasks</div>
+          <div id="recent-list" class="task-list"></div>
+        </div>
+      </aside>
+
+      <main class="content">
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="activity">Live Activity</button>
+          <button class="tab" data-tab="files">Changed Files <span id="files-count" class="count">0</span></button>
+          <button class="tab" data-tab="spec">Spec &amp; Rounds</button>
+          <button class="tab" data-tab="logs">Raw Log</button>
+        </nav>
+
+        <section id="panel-activity" class="panel active">
+          <div id="summary-box" class="summary-box hidden"></div>
+          <div id="events-list" class="events-list">
+            <div class="empty-state">Waiting for Codex tasks...</div>
+          </div>
+        </section>
+
+        <section id="panel-files" class="panel">
+          <pre id="diff-stat" class="code-block hidden"></pre>
+          <div id="files-list" class="files-list">
+            <div class="empty-state">No changed files recorded for this task.</div>
+          </div>
+        </section>
+
+        <section id="panel-spec" class="panel">
+          <div class="sub-heading">Task Specification (spec.md)</div>
+          <pre id="spec-content" class="code-block">No specification loaded.</pre>
+          <div class="sub-heading">Execution Rounds</div>
+          <div id="rounds-list" class="rounds-list"></div>
+        </section>
+
+        <section id="panel-logs" class="panel">
+          <div class="log-toolbar">
+            <input id="log-filter" type="text" class="input" placeholder="Filter log lines..." />
+            <label class="checkbox-label">
+              <input id="log-autoscroll" type="checkbox" checked />
+              Auto-scroll
+            </label>
+            <button id="btn-copy-logpath" class="btn btn-secondary hidden">Copy Log Path</button>
+          </div>
+          <pre id="raw-log" class="log-viewer"></pre>
+        </section>
+
+        <footer id="action-bar" class="action-bar hidden">
+          <button id="btn-ask-verify" class="btn btn-primary">Ask Antigravity to Verify</button>
+          <button id="btn-ask-rework" class="btn btn-secondary">Ask Antigravity to Rework</button>
+        </footer>
+      </main>
+    </div>
+  </div>
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>

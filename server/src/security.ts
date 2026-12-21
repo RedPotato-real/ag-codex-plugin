@@ -38,13 +38,13 @@ export function loadConfig(): RuntimeConfig {
         .map((p) => normalizeForCompare(safeRealpath(p)))
     : [];
 
-  const syncWaitRaw = Number(process.env.CODEX_DELEGATE_SYNC_WAIT_SEC ?? "90");
+  const syncWaitRaw = Number(process.env.CODEX_DELEGATE_SYNC_WAIT_SEC ?? "30");
   const hardTimeoutRaw = Number(process.env.CODEX_DELEGATE_HARD_TIMEOUT_SEC ?? "600");
 
   return {
     stateDir,
     allowedRoots,
-    syncWaitSec: Number.isFinite(syncWaitRaw) && syncWaitRaw >= 0 ? syncWaitRaw : 90,
+    syncWaitSec: Number.isFinite(syncWaitRaw) && syncWaitRaw >= 0 ? syncWaitRaw : 30,
     hardTimeoutSec: Number.isFinite(hardTimeoutRaw) && hardTimeoutRaw >= 30 ? hardTimeoutRaw : 600,
     codexBinHint: (process.env.CODEX_DELEGATE_CODEX_BIN ?? "codex").trim() || "codex",
     maxTasksPerProject: 30,

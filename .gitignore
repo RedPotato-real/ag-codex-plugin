@@ -22,8 +22,10 @@ temp/
 last-message-r*.txt
 rounds.jsonl
 
-# TypeScript build info
+# TypeScript build info & generated intermediate UI embed
 *.tsbuildinfo
+server/src/generated/
+server/dist/monitor.html
 
 # OS files
 .DS_Store
