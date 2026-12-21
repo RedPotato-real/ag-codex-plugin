@@ -1,0 +1,11 @@
+{
+  "name": "codex-delegate",
+  "displayName": "Codex Delegate",
+  "version": "0.1.0",
+  "description": "Plan tasks in Antigravity, delegate implementation and review to local OpenAI Codex CLI via a sandbox-aligned MCP server, and verify results in a closed loop.",
+  "suggestedPrompts": [
+    "规划并用 Codex 在当前项目中实现一个命令行工具",
+    "查看当前项目上次未完成的 Codex 任务并继续推进",
+    "用只读模式让 Codex 对我当前的 git 改动做一次代码审查"
+  ]
+}

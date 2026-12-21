@@ -1,0 +1,306 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import {
+  loadConfig,
+  resolveCodexCommand,
+  SecurityValidationError,
+  validateDirectoryPath,
+  validateExecutionRequest,
+  type ResolvedCodexCommand,
+} from "./security.js";
+import { StateStore } from "./state-store.js";
+import { JobManager } from "./job-manager.js";
+
+const config = loadConfig();
+const store = new StateStore(config);
+const manager = new JobManager(config, store);
+
+function jsonResult(data: unknown, isError = false) {
+  return {
+    isError,
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(data, null, 2),
+      },
+    ],
+  };
+}
+
+function handleError(err: unknown) {
+  if (err instanceof SecurityValidationError) {
+    return jsonResult({ error_kind: err.errorKind, message: err.message }, true);
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return jsonResult({ error_kind: "error", message }, true);
+}
+
+function escapeCmdArg(arg: string): string {
+  if (/^[a-zA-Z0-9._:=/-]+$/.test(arg)) return arg;
+  return `"${arg.replace(/"/g, '""')}"`;
+}
+
+function runQuickCodex(resolved: ResolvedCodexCommand, args: string[]): string {
+  if (resolved.kind === "ps1") {
+    return execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", resolved.executable, ...args],
+      { encoding: "utf8", windowsHide: true, timeout: 10000 }
+    ).trim();
+  }
+  if (resolved.kind === "cmd") {
+    const cmdLine = [escapeCmdArg(resolved.executable), ...args.map(escapeCmdArg)].join(" ");
+    const res = spawnSync("cmd.exe", ["/d", "/s", "/c", cmdLine], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 10000,
+      windowsVerbatimArguments: true,
+    });
+    if (res.error) throw res.error;
+    if (res.status !== 0) {
+      throw new Error((res.stderr || res.stdout || `exit code ${res.status}`).trim());
+    }
+    return (res.stdout || "").trim();
+  }
+  return execFileSync(resolved.executable, args, {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 10000,
+    shell: false,
+  }).trim();
+}
+
+const server = new McpServer({
+  name: "codex-delegate-mcp",
+  version: "0.1.0",
+});
+
+server.tool(
+  "codex_check_env",
+  "Check local Codex CLI installation, executable resolution, version, and MCP server configuration.",
+  {},
+  async () => {
+    const resolved = resolveCodexCommand(config.codexBinHint);
+    if (!resolved) {
+      return jsonResult(
+        {
+          installed: false,
+          codex_bin_hint: config.codexBinHint,
+          state_dir: config.stateDir,
+          allowed_roots: config.allowedRoots,
+          message: "Codex CLI not found on PATH. Install @openai/codex or set CODEX_DELEGATE_CODEX_BIN.",
+        },
+        true
+      );
+    }
+
+    let version: string | null = null;
+    let execHelpOk = false;
+    try {
+      version = runQuickCodex(resolved, ["--version"]);
+    } catch (err) {
+      version = err instanceof Error ? `error: ${err.message}` : "unknown";
+    }
+    try {
+      const help = runQuickCodex(resolved, ["exec", "--help"]);
+      execHelpOk = help.includes("--sandbox") && help.includes("--json");
+    } catch {
+      execHelpOk = false;
+    }
+
+    return jsonResult({
+      installed: true,
+      binary_path: resolved.executable,
+      binary_kind: resolved.kind,
+      version,
+      exec_flags_compatible: execHelpOk,
+      state_dir: config.stateDir,
+      allowed_roots: config.allowedRoots,
+      sync_wait_sec: config.syncWaitSec,
+      hard_timeout_sec: config.hardTimeoutSec,
+    });
+  }
+);
+
+server.tool(
+  "codex_run",
+  "Start a new Codex CLI task in a validated workspace directory. Uses sync-with-async-fallback: returns full results if finished within wait_seconds, or returns status='running' with job_id for polling.",
+  {
+    cwd: z.string().describe("Absolute path to the target workspace directory."),
+    title: z.string().describe("Short task title used to form a readable task_id."),
+    spec_markdown: z.string().describe("Complete structured task specification passed via stdin."),
+    profile: z
+      .enum(["inspect", "edit", "extended"])
+      .default("edit")
+      .describe("Permission profile: inspect (read-only), edit (workspace-write in Git repo), extended (requires user confirmation for add_dirs / skip_git_repo_check)."),
+    add_dirs: z
+      .array(z.string())
+      .optional()
+      .describe("Additional writable directories (only allowed with profile='extended')."),
+    skip_git_repo_check: z
+      .boolean()
+      .optional()
+      .describe("Allow running outside a Git repository (only allowed with profile='extended')."),
+    model: z.string().optional().describe("Optional Codex model override."),
+    reasoning_effort: z.enum(["low", "medium", "high"]).optional().describe("Optional reasoning effort override."),
+    wait_seconds: z.number().min(0).max(600).optional().describe("Seconds to wait synchronously before returning running status."),
+  },
+  async (input) => {
+    try {
+      const validated = validateExecutionRequest({
+        cwd: input.cwd,
+        profile: input.profile,
+        addDirs: input.add_dirs,
+        skipGitRepoCheck: input.skip_git_repo_check,
+        config,
+      });
+      const result = await manager.startNewTask({
+        cwd: validated.cwd,
+        title: input.title,
+        specMarkdown: input.spec_markdown,
+        profile: input.profile,
+        addDirs: validated.addDirs,
+        skipGitRepoCheck: validated.skipGitRepoCheck,
+        model: input.model,
+        reasoningEffort: input.reasoning_effort,
+        waitSeconds: input.wait_seconds,
+      });
+      return jsonResult(result, result.status === "failed" || result.status === "timed_out");
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
+server.tool(
+  "codex_resume",
+  "Resume an existing Codex task/thread with follow-up feedback, test errors, or incremental changes.",
+  {
+    cwd: z.string().describe("Absolute path to the target workspace directory."),
+    task_id: z.string().optional().describe("Existing task_id created by codex_run."),
+    thread_id: z.string().optional().describe("Existing Codex thread_id (if task_id is omitted)."),
+    feedback_markdown: z.string().describe("Concrete feedback, failure logs, or incremental instructions."),
+    profile: z
+      .enum(["inspect", "edit", "extended"])
+      .optional()
+      .describe("Optional profile override; defaults to the task's previous profile."),
+    model: z.string().optional().describe("Optional Codex model override."),
+    reasoning_effort: z.enum(["low", "medium", "high"]).optional().describe("Optional reasoning effort override."),
+    wait_seconds: z.number().min(0).max(600).optional().describe("Seconds to wait synchronously before returning running status."),
+  },
+  async (input) => {
+    try {
+      const cwd = validateDirectoryPath(input.cwd, config, "cwd");
+      if (!input.task_id && !input.thread_id) {
+        return jsonResult({ error_kind: "invalid_input", message: "Either task_id or thread_id is required." }, true);
+      }
+      const existingMeta = input.task_id ? store.readMeta(cwd, input.task_id) : null;
+      const effectiveProfile = input.profile ?? existingMeta?.profile ?? "edit";
+      const effectiveSkipGit = existingMeta?.skip_git_repo_check ?? false;
+      const validated = validateExecutionRequest({
+        cwd,
+        profile: effectiveProfile,
+        skipGitRepoCheck: effectiveSkipGit,
+        config,
+      });
+      const result = await manager.resumeTask({
+        cwd: validated.cwd,
+        taskId: input.task_id,
+        threadId: input.thread_id,
+        feedbackMarkdown: input.feedback_markdown,
+        profileOverride: input.profile,
+        skipGitRepoCheck: validated.skipGitRepoCheck,
+        model: input.model,
+        reasoningEffort: input.reasoning_effort,
+        waitSeconds: input.wait_seconds,
+      });
+      return jsonResult(result, result.status === "failed" || result.status === "timed_out");
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
+server.tool(
+  "codex_job_status",
+  "Poll status and recent events for a running or finished Codex job.",
+  {
+    job_id: z.string().describe("Job ID returned by codex_run or codex_resume."),
+    wait_seconds: z.number().min(0).max(300).default(30).describe("Long-poll wait duration in seconds."),
+    tail_lines: z.number().min(1).max(80).default(20).describe("Number of recent structured events to include."),
+  },
+  async (input) => {
+    try {
+      const result = await manager.getJobStatus(input.job_id, input.wait_seconds, input.tail_lines);
+      return jsonResult(result, result.status === "failed" || result.status === "timed_out");
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
+server.tool(
+  "codex_cancel_job",
+  "Terminate a running Codex job and its child process tree, releasing the workspace lock.",
+  {
+    job_id: z.string().describe("Job ID to cancel."),
+  },
+  async (input) => {
+    try {
+      const result = await manager.cancelJob(input.job_id);
+      return jsonResult(result);
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
+server.tool(
+  "codex_list_tasks",
+  "List recent persisted Codex tasks for a workspace directory to restore context across conversations.",
+  {
+    cwd: z.string().describe("Absolute path to the workspace directory."),
+    limit: z.number().min(1).max(30).default(10).describe("Maximum number of tasks to return."),
+  },
+  async (input) => {
+    try {
+      const cwd = validateDirectoryPath(input.cwd, config, "cwd");
+      return jsonResult({ cwd, tasks: store.listTasks(cwd, input.limit) });
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
+server.tool(
+  "codex_get_task",
+  "Load a persisted task's metadata, original spec.md, and round summaries.",
+  {
+    cwd: z.string().describe("Absolute path to the workspace directory."),
+    task_id: z.string().describe("Task ID to load."),
+    include_spec: z.boolean().default(true).describe("Include spec.md content."),
+    include_rounds: z.boolean().default(true).describe("Include rounds.jsonl summary entries."),
+  },
+  async (input) => {
+    try {
+      const cwd = validateDirectoryPath(input.cwd, config, "cwd");
+      const meta = store.readMeta(cwd, input.task_id);
+      if (!meta) {
+        return jsonResult({ error_kind: "not_found", message: `Task not found: ${input.task_id}` }, true);
+      }
+      return jsonResult({
+        meta,
+        spec_markdown: input.include_spec ? store.readSpec(cwd, input.task_id) : undefined,
+        rounds: input.include_rounds ? store.readRounds(cwd, input.task_id) : undefined,
+        log_path: store.logPath(cwd, input.task_id),
+      });
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
+const transport = new StdioServerTransport();
+await server.connect(transport);

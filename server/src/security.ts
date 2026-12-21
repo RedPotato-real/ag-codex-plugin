@@ -1,0 +1,356 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+export type PermissionProfile = "inspect" | "edit" | "extended";
+export type ReasoningEffort = "low" | "medium" | "high";
+
+export interface RuntimeConfig {
+  stateDir: string;
+  allowedRoots: string[];
+  syncWaitSec: number;
+  hardTimeoutSec: number;
+  codexBinHint: string;
+  maxTasksPerProject: number;
+}
+
+export interface ResolvedCodexCommand {
+  executable: string;
+  kind: "exe" | "ps1" | "cmd" | "bin";
+}
+
+export function loadConfig(): RuntimeConfig {
+  const home = os.homedir();
+  const stateDirEnv = (process.env.CODEX_DELEGATE_STATE_DIR ?? "").trim();
+  const stateDir = stateDirEnv
+    ? path.resolve(stateDirEnv)
+    : path.join(home, ".gemini", "codex-delegate", "state");
+
+  const allowedEnv = (process.env.CODEX_DELEGATE_ALLOWED_ROOTS ?? "").trim();
+  const sep = process.platform === "win32" ? ";" : ":";
+  const allowedRoots = allowedEnv
+    ? allowedEnv
+        .split(sep)
+        .map((p) => p.trim())
+        .filter(Boolean)
+        .map((p) => normalizeForCompare(safeRealpath(p)))
+    : [];
+
+  const syncWaitRaw = Number(process.env.CODEX_DELEGATE_SYNC_WAIT_SEC ?? "90");
+  const hardTimeoutRaw = Number(process.env.CODEX_DELEGATE_HARD_TIMEOUT_SEC ?? "600");
+
+  return {
+    stateDir,
+    allowedRoots,
+    syncWaitSec: Number.isFinite(syncWaitRaw) && syncWaitRaw >= 0 ? syncWaitRaw : 90,
+    hardTimeoutSec: Number.isFinite(hardTimeoutRaw) && hardTimeoutRaw >= 30 ? hardTimeoutRaw : 600,
+    codexBinHint: (process.env.CODEX_DELEGATE_CODEX_BIN ?? "codex").trim() || "codex",
+    maxTasksPerProject: 30,
+  };
+}
+
+export function safeRealpath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export function normalizeForCompare(p: string): string {
+  const normalized = path.normalize(p);
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+export function isSameOrSubpath(target: string, base: string): boolean {
+  const normTarget = normalizeForCompare(target);
+  const normBase = normalizeForCompare(base);
+  const rel = path.relative(normBase, normTarget);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function getBlockedDirectories(): string[] {
+  const candidates: (string | undefined)[] = [
+    process.env.SystemRoot,
+    process.env.WINDIR,
+    process.env.ProgramFiles,
+    process.env["ProgramFiles(x86)"],
+    process.env.ProgramData,
+    process.env.CODEX_HOME,
+    path.join(os.homedir(), ".ssh"),
+    path.join(os.homedir(), ".aws"),
+    path.join(os.homedir(), ".gemini"),
+    path.join(os.homedir(), ".codex"),
+  ];
+
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of candidates) {
+    if (!item || !item.trim()) continue;
+    const real = safeRealpath(item.trim());
+    const key = normalizeForCompare(real);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(real);
+    }
+  }
+  return result;
+}
+
+export function isFilesystemRoot(resolvedPath: string): boolean {
+  const parsed = path.parse(resolvedPath);
+  return normalizeForCompare(parsed.root) === normalizeForCompare(resolvedPath);
+}
+
+export function isInsideGitRepo(cwd: string): boolean {
+  let current = safeRealpath(cwd);
+  while (true) {
+    if (fs.existsSync(path.join(current, ".git"))) {
+      return true;
+    }
+    const parent = path.dirname(current);
+    if (normalizeForCompare(parent) === normalizeForCompare(current)) {
+      return false;
+    }
+    current = parent;
+  }
+}
+
+export class SecurityValidationError extends Error {
+  constructor(
+    public readonly errorKind:
+      | "invalid_cwd"
+      | "blocked_path"
+      | "outside_allowed_roots"
+      | "not_a_git_repo"
+      | "profile_violation",
+    message: string
+  ) {
+    super(message);
+    this.name = "SecurityValidationError";
+  }
+}
+
+export function validateDirectoryPath(
+  rawPath: string,
+  config: RuntimeConfig,
+  label: string
+): string {
+  if (!rawPath || !rawPath.trim()) {
+    throw new SecurityValidationError("invalid_cwd", `${label} must be a non-empty path.`);
+  }
+  if (!path.isAbsolute(rawPath)) {
+    throw new SecurityValidationError("invalid_cwd", `${label} must be an absolute path: ${rawPath}`);
+  }
+  const real = safeRealpath(rawPath);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(real);
+  } catch {
+    throw new SecurityValidationError("invalid_cwd", `${label} does not exist: ${real}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new SecurityValidationError("invalid_cwd", `${label} is not a directory: ${real}`);
+  }
+  if (isFilesystemRoot(real)) {
+    throw new SecurityValidationError("blocked_path", `${label} cannot be a filesystem root: ${real}`);
+  }
+
+  for (const blocked of getBlockedDirectories()) {
+    if (isSameOrSubpath(real, blocked)) {
+      throw new SecurityValidationError(
+        "blocked_path",
+        `${label} is inside a protected system or credential directory (${blocked}): ${real}`
+      );
+    }
+  }
+
+  if (config.allowedRoots.length > 0) {
+    const allowed = config.allowedRoots.some((root) => isSameOrSubpath(real, root));
+    if (!allowed) {
+      throw new SecurityValidationError(
+        "outside_allowed_roots",
+        `${label} is outside CODEX_DELEGATE_ALLOWED_ROOTS: ${real}`
+      );
+    }
+  }
+
+  return real;
+}
+
+export function validateExecutionRequest(params: {
+  cwd: string;
+  profile: PermissionProfile;
+  addDirs?: string[];
+  skipGitRepoCheck?: boolean;
+  config: RuntimeConfig;
+}): { cwd: string; addDirs: string[]; skipGitRepoCheck: boolean } {
+  const cwd = validateDirectoryPath(params.cwd, params.config, "cwd");
+  const rawAddDirs = params.addDirs ?? [];
+  const skipGit = Boolean(params.skipGitRepoCheck);
+
+  if (params.profile !== "extended") {
+    if (rawAddDirs.length > 0) {
+      throw new SecurityValidationError(
+        "profile_violation",
+        "add_dirs is only permitted when profile is 'extended' (requires explicit user confirmation)."
+      );
+    }
+    if (skipGit) {
+      throw new SecurityValidationError(
+        "profile_violation",
+        "skip_git_repo_check is only permitted when profile is 'extended' (requires explicit user confirmation)."
+      );
+    }
+  }
+
+  const addDirs = rawAddDirs.map((d, idx) =>
+    validateDirectoryPath(d, params.config, `add_dirs[${idx}]`)
+  );
+
+  if (params.profile === "edit" && !isInsideGitRepo(cwd)) {
+    throw new SecurityValidationError(
+      "not_a_git_repo",
+      `Workspace is not inside a Git repository: ${cwd}. Ask the user whether to initialize Git or re-run with profile='extended' and skip_git_repo_check=true.`
+    );
+  }
+
+  return { cwd, addDirs, skipGitRepoCheck: skipGit };
+}
+
+function classifyExecutable(filePath: string): ResolvedCodexCommand["kind"] {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".ps1") return "ps1";
+  if (ext === ".cmd" || ext === ".bat") return "cmd";
+  if (ext === ".exe") return "exe";
+  return "bin";
+}
+
+export function resolveCodexCommand(hint: string): ResolvedCodexCommand | null {
+  if (path.isAbsolute(hint) || hint.includes("/") || hint.includes("\\")) {
+    const resolved = path.resolve(hint);
+    if (fs.existsSync(resolved)) {
+      return { executable: resolved, kind: classifyExecutable(resolved) };
+    }
+    return null;
+  }
+
+  if (process.platform === "win32") {
+    try {
+      const output = execFileSync("where.exe", [hint], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 5000,
+      });
+      const candidates = output
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && fs.existsSync(line));
+
+      // Prefer native .exe -> .cmd -> .ps1 -> other
+      const rank = (filePath: string): number => {
+        const ext = path.extname(filePath).toLowerCase();
+        if (ext === ".exe") return 0;
+        if (ext === ".cmd" || ext === ".bat") return 1;
+        if (ext === ".ps1") return 2;
+        return 3;
+      };
+      candidates.sort((a, b) => rank(a) - rank(b));
+      if (candidates.length > 0) {
+        return { executable: candidates[0], kind: classifyExecutable(candidates[0]) };
+      }
+    } catch {
+      return null;
+    }
+  } else {
+    try {
+      const output = execFileSync("which", [hint], { encoding: "utf8", timeout: 5000 });
+      const first = output.split(/\r?\n/)[0]?.trim();
+      if (first && fs.existsSync(first)) {
+        return { executable: first, kind: "bin" };
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+export function buildCodexRunArgs(params: {
+  cwd: string;
+  profile: PermissionProfile;
+  addDirs: string[];
+  skipGitRepoCheck: boolean;
+  lastMessageFile: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+}): string[] {
+  const sandboxMode = params.profile === "inspect" ? "read-only" : "workspace-write";
+  const args: string[] = [
+    "exec",
+    "-C",
+    params.cwd,
+    "-s",
+    sandboxMode,
+    "-c",
+    'approval_policy="never"',
+    "--json",
+    "-o",
+    params.lastMessageFile,
+  ];
+
+  if (params.skipGitRepoCheck) {
+    args.push("--skip-git-repo-check");
+  }
+  for (const dir of params.addDirs) {
+    args.push("--add-dir", dir);
+  }
+  if (params.model?.trim()) {
+    args.push("-m", params.model.trim());
+  }
+  if (params.reasoningEffort) {
+    args.push("-c", `model_reasoning_effort="${params.reasoningEffort}"`);
+  }
+
+  // Read prompt from stdin to avoid shell escaping and command-line length limits.
+  args.push("-");
+  return args;
+}
+
+export function buildCodexResumeArgs(params: {
+  threadId: string;
+  profile: PermissionProfile;
+  skipGitRepoCheck: boolean;
+  lastMessageFile: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+}): string[] {
+  const sandboxMode = params.profile === "inspect" ? "read-only" : "workspace-write";
+  const args: string[] = [
+    "exec",
+    "resume",
+    "-c",
+    `sandbox_mode="${sandboxMode}"`,
+    "-c",
+    'approval_policy="never"',
+    "--json",
+    "-o",
+    params.lastMessageFile,
+  ];
+
+  if (params.skipGitRepoCheck) {
+    args.push("--skip-git-repo-check");
+  }
+  if (params.model?.trim()) {
+    args.push("-m", params.model.trim());
+  }
+  if (params.reasoningEffort) {
+    args.push("-c", `model_reasoning_effort="${params.reasoningEffort}"`);
+  }
+
+  args.push(params.threadId, "-");
+  return args;
+}

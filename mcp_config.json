@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "codex-delegate-mcp": {
+      "command": "node",
+      "args": ["server/dist/index.mjs"],
+      "env": {
+        "CODEX_DELEGATE_STATE_DIR": "",
+        "CODEX_DELEGATE_ALLOWED_ROOTS": "",
+        "CODEX_DELEGATE_SYNC_WAIT_SEC": "90",
+        "CODEX_DELEGATE_HARD_TIMEOUT_SEC": "600",
+        "CODEX_DELEGATE_CODEX_BIN": "codex"
+      }
+    }
+  }
+}

@@ -1,0 +1,266 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { normalizeForCompare, type PermissionProfile, type RuntimeConfig } from "./security.js";
+
+export type TaskStatus =
+  | "running"
+  | "completed"
+  | "failed"
+  | "timed_out"
+  | "cancelled";
+
+export interface TaskMeta {
+  task_id: string;
+  title: string;
+  cwd: string;
+  profile: PermissionProfile;
+  skip_git_repo_check: boolean;
+  thread_id: string | null;
+  status: TaskStatus;
+  round: number;
+  active_job_id: string | null;
+  git_base_head: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RoundRecord {
+  round: number;
+  job_id: string;
+  type: "run" | "resume";
+  profile: PermissionProfile;
+  thread_id: string | null;
+  status: TaskStatus;
+  exit_code: number | null;
+  summary: string;
+  changed_files: string[];
+  git_diff_stat: string | null;
+  error_kind: string | null;
+  duration_sec: number;
+  ts: string;
+}
+
+export interface ProjectTaskIndexEntry {
+  task_id: string;
+  title: string;
+  status: TaskStatus;
+  round: number;
+  thread_id: string | null;
+  profile: PermissionProfile;
+  updated_at: string;
+}
+
+interface ProjectIndexFile {
+  cwd: string;
+  tasks: ProjectTaskIndexEntry[];
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function slugifyTitle(title: string): string {
+  const cleaned = title
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 36);
+  return cleaned || "task";
+}
+
+function makeTimestampPrefix(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+export class StateStore {
+  constructor(private readonly config: RuntimeConfig) {}
+
+  get stateDir(): string {
+    return this.config.stateDir;
+  }
+
+  private projectDir(cwd: string): string {
+    const hash = crypto
+      .createHash("sha256")
+      .update(normalizeForCompare(cwd))
+      .digest("hex")
+      .slice(0, 12);
+    return path.join(this.config.stateDir, hash);
+  }
+
+  private tasksDir(cwd: string): string {
+    return path.join(this.projectDir(cwd), "tasks");
+  }
+
+  private indexPath(cwd: string): string {
+    return path.join(this.projectDir(cwd), "index.json");
+  }
+
+  taskDir(cwd: string, taskId: string): string {
+    return path.join(this.tasksDir(cwd), taskId);
+  }
+
+  metaPath(cwd: string, taskId: string): string {
+    return path.join(this.taskDir(cwd, taskId), "meta.json");
+  }
+
+  specPath(cwd: string, taskId: string): string {
+    return path.join(this.taskDir(cwd, taskId), "spec.md");
+  }
+
+  roundsPath(cwd: string, taskId: string): string {
+    return path.join(this.taskDir(cwd, taskId), "rounds.jsonl");
+  }
+
+  logPath(cwd: string, taskId: string): string {
+    return path.join(this.taskDir(cwd, taskId), "raw.log");
+  }
+
+  lastMessagePath(cwd: string, taskId: string, round: number): string {
+    return path.join(this.taskDir(cwd, taskId), `last-message-r${round}.txt`);
+  }
+
+  createTask(params: {
+    cwd: string;
+    title: string;
+    specMarkdown: string;
+    profile: PermissionProfile;
+    skipGitRepoCheck: boolean;
+    gitBaseHead: string | null;
+    jobId: string;
+  }): TaskMeta {
+    const id = `${makeTimestampPrefix()}-${slugifyTitle(params.title)}`;
+    const dir = this.taskDir(params.cwd, id);
+    fs.mkdirSync(dir, { recursive: true });
+
+    const ts = nowIso();
+    const meta: TaskMeta = {
+      task_id: id,
+      title: params.title,
+      cwd: params.cwd,
+      profile: params.profile,
+      skip_git_repo_check: params.skipGitRepoCheck,
+      thread_id: null,
+      status: "running",
+      round: 1,
+      active_job_id: params.jobId,
+      git_base_head: params.gitBaseHead,
+      created_at: ts,
+      updated_at: ts,
+    };
+
+    fs.writeFileSync(this.specPath(params.cwd, id), params.specMarkdown, "utf8");
+    this.saveMeta(meta);
+    this.upsertIndex(meta);
+    this.pruneOldTasks(params.cwd);
+    return meta;
+  }
+
+  readMeta(cwd: string, taskId: string): TaskMeta | null {
+    const file = this.metaPath(cwd, taskId);
+    if (!fs.existsSync(file)) return null;
+    return JSON.parse(fs.readFileSync(file, "utf8")) as TaskMeta;
+  }
+
+  saveMeta(meta: TaskMeta): void {
+    const dir = this.taskDir(meta.cwd, meta.task_id);
+    fs.mkdirSync(dir, { recursive: true });
+    meta.updated_at = nowIso();
+    fs.writeFileSync(this.metaPath(meta.cwd, meta.task_id), JSON.stringify(meta, null, 2), "utf8");
+    this.upsertIndex(meta);
+  }
+
+  appendRound(cwd: string, taskId: string, record: RoundRecord): void {
+    const file = this.roundsPath(cwd, taskId);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify(record)}\n`, "utf8");
+  }
+
+  readSpec(cwd: string, taskId: string): string | null {
+    const file = this.specPath(cwd, taskId);
+    if (!fs.existsSync(file)) return null;
+    return fs.readFileSync(file, "utf8");
+  }
+
+  readRounds(cwd: string, taskId: string): RoundRecord[] {
+    const file = this.roundsPath(cwd, taskId);
+    if (!fs.existsSync(file)) return [];
+    return fs
+      .readFileSync(file, "utf8")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line) as RoundRecord];
+        } catch {
+          return [];
+        }
+      });
+  }
+
+  listTasks(cwd: string, limit = 10): ProjectTaskIndexEntry[] {
+    const idx = this.readIndex(cwd);
+    return idx.tasks.slice(0, Math.max(1, limit));
+  }
+
+  findTaskByThreadId(cwd: string, threadId: string): TaskMeta | null {
+    const idx = this.readIndex(cwd);
+    const match = idx.tasks.find((t) => t.thread_id === threadId);
+    if (!match) return null;
+    return this.readMeta(cwd, match.task_id);
+  }
+
+  private readIndex(cwd: string): ProjectIndexFile {
+    const file = this.indexPath(cwd);
+    if (!fs.existsSync(file)) {
+      return { cwd, tasks: [] };
+    }
+    try {
+      return JSON.parse(fs.readFileSync(file, "utf8")) as ProjectIndexFile;
+    } catch {
+      return { cwd, tasks: [] };
+    }
+  }
+
+  private upsertIndex(meta: TaskMeta): void {
+    const idx = this.readIndex(meta.cwd);
+    const entry: ProjectTaskIndexEntry = {
+      task_id: meta.task_id,
+      title: meta.title,
+      status: meta.status,
+      round: meta.round,
+      thread_id: meta.thread_id,
+      profile: meta.profile,
+      updated_at: meta.updated_at,
+    };
+    const filtered = idx.tasks.filter((t) => t.task_id !== meta.task_id);
+    filtered.unshift(entry);
+    filtered.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    idx.cwd = meta.cwd;
+    idx.tasks = filtered;
+    const file = this.indexPath(meta.cwd);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(idx, null, 2), "utf8");
+  }
+
+  private pruneOldTasks(cwd: string): void {
+    const idx = this.readIndex(cwd);
+    if (idx.tasks.length <= this.config.maxTasksPerProject) return;
+    const keep = idx.tasks.slice(0, this.config.maxTasksPerProject);
+    const remove = idx.tasks.slice(this.config.maxTasksPerProject);
+    for (const item of remove) {
+      if (item.status === "running") {
+        keep.push(item);
+        continue;
+      }
+      const dir = this.taskDir(cwd, item.task_id);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    idx.tasks = keep;
+    fs.writeFileSync(this.indexPath(cwd), JSON.stringify(idx, null, 2), "utf8");
+  }
+}
