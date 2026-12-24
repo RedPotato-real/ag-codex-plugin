@@ -1,14 +1,21 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { normalizeForCompare, type PermissionProfile, type RuntimeConfig } from "./security.js";
+import {
+  normalizeForCompare,
+  parseReasoningEffort,
+  type PermissionProfile,
+  type RuntimeConfig,
+  type UserSettings,
+} from "./security.js";
 
 export type TaskStatus =
   | "running"
   | "completed"
   | "failed"
   | "timed_out"
-  | "cancelled";
+  | "cancelled"
+  | "interrupted";
 
 export interface TaskMeta {
   task_id: string;
@@ -112,6 +119,62 @@ export class StateStore {
 
   private globalRecentPath(): string {
     return path.join(this.config.stateDir, "recent.json");
+  }
+
+  settingsPath(): string {
+    return path.join(this.config.stateDir, "settings.json");
+  }
+
+  readSettings(): UserSettings {
+    const empty: UserSettings = {
+      default_model: "",
+      default_reasoning_effort: "",
+      sync_wait_sec: null,
+      hard_timeout_sec: null,
+      allowed_roots: [],
+    };
+    const file = this.settingsPath();
+    if (!fs.existsSync(file)) return empty;
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<UserSettings>;
+      return {
+        default_model: typeof raw.default_model === "string" ? raw.default_model.trim() : "",
+        default_reasoning_effort: parseReasoningEffort(raw.default_reasoning_effort),
+        sync_wait_sec:
+          typeof raw.sync_wait_sec === "number" && Number.isFinite(raw.sync_wait_sec) && raw.sync_wait_sec >= 0
+            ? Math.min(600, Math.round(raw.sync_wait_sec))
+            : null,
+        hard_timeout_sec:
+          typeof raw.hard_timeout_sec === "number" && Number.isFinite(raw.hard_timeout_sec) && raw.hard_timeout_sec >= 30
+            ? Math.min(3600, Math.round(raw.hard_timeout_sec))
+            : null,
+        allowed_roots: Array.isArray(raw.allowed_roots)
+          ? raw.allowed_roots.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean)
+          : [],
+      };
+    } catch {
+      return empty;
+    }
+  }
+
+  saveSettings(next: UserSettings): UserSettings {
+    const normalized: UserSettings = {
+      default_model: next.default_model.trim(),
+      default_reasoning_effort: parseReasoningEffort(next.default_reasoning_effort),
+      sync_wait_sec:
+        next.sync_wait_sec !== null && Number.isFinite(next.sync_wait_sec) && next.sync_wait_sec >= 0
+          ? Math.min(600, Math.round(next.sync_wait_sec))
+          : null,
+      hard_timeout_sec:
+        next.hard_timeout_sec !== null && Number.isFinite(next.hard_timeout_sec) && next.hard_timeout_sec >= 30
+          ? Math.min(3600, Math.round(next.hard_timeout_sec))
+          : null,
+      allowed_roots: next.allowed_roots.map((x) => x.trim()).filter(Boolean),
+    };
+    const file = this.settingsPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(normalized, null, 2), "utf8");
+    return normalized;
   }
 
   taskDir(cwd: string, taskId: string): string {
@@ -271,6 +334,66 @@ export class StateStore {
     const match = idx.tasks.find((t) => t.thread_id === threadId);
     if (!match) return null;
     return this.readMeta(cwd, match.task_id);
+  }
+
+  reconcileStaleRunningTasks(): number {
+    if (!fs.existsSync(this.config.stateDir)) return 0;
+    let recovered = 0;
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(this.config.stateDir, { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const tasksRoot = path.join(this.config.stateDir, entry.name, "tasks");
+      if (!fs.existsSync(tasksRoot)) continue;
+
+      let taskDirs: fs.Dirent[];
+      try {
+        taskDirs = fs.readdirSync(tasksRoot, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const taskDir of taskDirs) {
+        if (!taskDir.isDirectory()) continue;
+        const metaFile = path.join(tasksRoot, taskDir.name, "meta.json");
+        if (!fs.existsSync(metaFile)) continue;
+        try {
+          const meta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as TaskMeta;
+          if (meta.status === "running") {
+            meta.status = "interrupted";
+            meta.active_job_id = null;
+            this.saveMeta(meta);
+            recovered += 1;
+          }
+        } catch {
+          // Skip unreadable or malformed meta files.
+        }
+      }
+    }
+
+    // Also normalize any orphaned running entries in recent.json.
+    const recent = this.listRecentTasks(50);
+    let recentChanged = false;
+    for (const item of recent) {
+      if (item.status === "running") {
+        item.status = "interrupted";
+        item.updated_at = nowIso();
+        recentChanged = true;
+      }
+    }
+    if (recentChanged) {
+      const file = this.globalRecentPath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(recent.slice(0, 30), null, 2), "utf8");
+    }
+
+    return recovered;
   }
 
   private readIndex(cwd: string): ProjectIndexFile {

@@ -46,6 +46,7 @@
           <button class="tab" data-tab="files">Changed Files <span id="files-count" class="count">0</span></button>
           <button class="tab" data-tab="spec">Spec &amp; Rounds</button>
           <button class="tab" data-tab="logs">Raw Log</button>
+          <button class="tab" data-tab="settings">Settings</button>
         </nav>
 
         <section id="panel-activity" class="panel active">
@@ -79,6 +80,59 @@
             <button id="btn-copy-logpath" class="btn btn-secondary hidden">Copy Log Path</button>
           </div>
           <pre id="raw-log" class="log-viewer"></pre>
+        </section>
+
+        <section id="panel-settings" class="panel">
+          <form id="settings-form" class="settings-form">
+            <div class="form-hint">
+              Changes save to <span id="settings-path" class="mono">settings.json</span> and take effect immediately without restarting MCP.
+              Priority: per-call argument &gt; Settings &gt; env vars &gt; Codex config.toml.
+            </div>
+
+            <div class="form-row">
+              <div class="label-row">
+                <label class="form-label" for="set-model-select">Default Codex Model</label>
+                <button type="button" id="btn-refresh-models" class="btn-link">Refresh models</button>
+              </div>
+              <select id="set-model-select" class="input">
+                <option value="">Inherit (Codex config.toml)</option>
+                <option value="__custom__">Custom model...</option>
+              </select>
+              <input id="set-model-custom" type="text" class="input hidden" placeholder="Enter custom model slug" />
+              <div id="model-source-hint" class="field-hint"></div>
+            </div>
+
+            <div class="form-row">
+              <label class="form-label" for="set-effort">Default Reasoning Effort</label>
+              <select id="set-effort" class="input">
+                <option value="">Inherit (config.toml)</option>
+              </select>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label class="form-label" for="set-sync-wait">Sync Wait Timeout (sec, 0–600)</label>
+                <input id="set-sync-wait" type="number" min="0" max="600" class="input" placeholder="Default: 30" />
+              </div>
+              <div class="form-row">
+                <label class="form-label" for="set-hard-timeout">Hard Timeout (sec, 30–3600)</label>
+                <input id="set-hard-timeout" type="number" min="30" max="3600" class="input" placeholder="Default: 600" />
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label class="form-label" for="set-allowed-roots">Allowed Workspace Roots (one absolute path per line; blank = blacklist only)</label>
+              <textarea id="set-allowed-roots" rows="3" class="input mono" placeholder="e.g.&#10;D:\projects&#10;E:\learning project"></textarea>
+            </div>
+
+            <div class="form-actions">
+              <span id="settings-feedback" class="settings-feedback"></span>
+              <div class="form-buttons">
+                <button type="button" id="btn-reset-settings" class="btn btn-secondary">Reset to Defaults</button>
+                <button type="submit" id="btn-save-settings" class="btn btn-primary">Save Settings</button>
+              </div>
+            </div>
+          </form>
         </section>
 
         <footer id="action-bar" class="action-bar hidden">

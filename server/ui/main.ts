@@ -66,6 +66,37 @@ interface RoundRecord {
   ts: string;
 }
 
+interface DiscoveredModel {
+  slug: string;
+  display_name: string;
+  description: string;
+  default_reasoning_level: string;
+  supported_reasoning_levels: string[];
+}
+
+interface SettingsPayload {
+  settings: {
+    default_model: string;
+    default_reasoning_effort: string;
+    sync_wait_sec: number | null;
+    hard_timeout_sec: number | null;
+    allowed_roots: string[];
+  };
+  settings_path: string;
+  model_catalog?: {
+    source_path: string;
+    fetched_at: string | null;
+    models: DiscoveredModel[];
+  };
+  env_defaults: {
+    default_model: string;
+    default_reasoning_effort: string;
+    sync_wait_sec: number;
+    hard_timeout_sec: number;
+    allowed_roots: string[];
+  };
+}
+
 const app = new App({ name: "Codex Monitor", version: "0.2.0" }, {});
 
 const state = {
@@ -113,6 +144,19 @@ const els = {
   actionBar: $<HTMLElement>("action-bar"),
   btnAskVerify: $<HTMLButtonElement>("btn-ask-verify"),
   btnAskRework: $<HTMLButtonElement>("btn-ask-rework"),
+  settingsForm: $<HTMLFormElement>("settings-form"),
+  settingsPath: $<HTMLSpanElement>("settings-path"),
+  setModelSelect: $<HTMLSelectElement>("set-model-select"),
+  setModelCustom: $<HTMLInputElement>("set-model-custom"),
+  btnRefreshModels: $<HTMLButtonElement>("btn-refresh-models"),
+  modelSourceHint: $<HTMLDivElement>("model-source-hint"),
+  setEffort: $<HTMLSelectElement>("set-effort"),
+  setSyncWait: $<HTMLInputElement>("set-sync-wait"),
+  setHardTimeout: $<HTMLInputElement>("set-hard-timeout"),
+  setAllowedRoots: $<HTMLTextAreaElement>("set-allowed-roots"),
+  settingsFeedback: $<HTMLSpanElement>("settings-feedback"),
+  btnResetSettings: $<HTMLButtonElement>("btn-reset-settings"),
+  btnSaveSettings: $<HTMLButtonElement>("btn-save-settings"),
 };
 
 function parseToolResult<T>(res: unknown): T | null {
@@ -446,8 +490,197 @@ document.querySelectorAll<HTMLButtonElement>(".tab").forEach((tab) => {
     const name = tab.dataset.tab!;
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
     document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${name}`));
+    if (name === "settings") {
+      void loadSettings();
+    }
   };
 });
+
+let discoveredModels: DiscoveredModel[] = [];
+
+function getSelectedModelValue(): string {
+  return els.setModelSelect.value === "__custom__"
+    ? els.setModelCustom.value.trim()
+    : els.setModelSelect.value;
+}
+
+function populateEffortOptions(modelSlug: string, currentEffort: string): void {
+  const matched = discoveredModels.find((m) => m.slug === modelSlug);
+  let efforts: string[] = [];
+  if (matched && matched.supported_reasoning_levels.length > 0) {
+    efforts = matched.supported_reasoning_levels;
+  } else {
+    const union = new Set<string>();
+    for (const m of discoveredModels) {
+      for (const lv of m.supported_reasoning_levels) union.add(lv);
+    }
+    efforts = union.size > 0 ? Array.from(union) : ["low", "medium", "high"];
+  }
+  if (currentEffort && !efforts.includes(currentEffort)) {
+    efforts = [...efforts, currentEffort];
+  }
+
+  els.setEffort.innerHTML = "";
+  const inheritOpt = document.createElement("option");
+  inheritOpt.value = "";
+  inheritOpt.textContent = matched?.default_reasoning_level
+    ? `Inherit (model default: ${matched.default_reasoning_level})`
+    : "Inherit (config.toml)";
+  els.setEffort.appendChild(inheritOpt);
+
+  for (const effort of efforts) {
+    const opt = document.createElement("option");
+    opt.value = effort;
+    opt.textContent = effort;
+    els.setEffort.appendChild(opt);
+  }
+  els.setEffort.value = currentEffort || "";
+}
+
+function populateSettingsForm(data: SettingsPayload): void {
+  els.settingsPath.textContent = data.settings_path;
+  discoveredModels = data.model_catalog?.models ?? [];
+
+  // Build model dropdown dynamically from local Codex models_cache.json.
+  els.setModelSelect.innerHTML = "";
+  const inheritOpt = document.createElement("option");
+  inheritOpt.value = "";
+  inheritOpt.textContent = data.env_defaults.default_model
+    ? `Inherit (env: ${data.env_defaults.default_model})`
+    : "Inherit (Codex config.toml)";
+  els.setModelSelect.appendChild(inheritOpt);
+
+  for (const m of discoveredModels) {
+    const opt = document.createElement("option");
+    opt.value = m.slug;
+    opt.textContent = m.display_name !== m.slug ? `${m.display_name} (${m.slug})` : m.slug;
+    if (m.description) opt.title = m.description;
+    els.setModelSelect.appendChild(opt);
+  }
+
+  const customOpt = document.createElement("option");
+  customOpt.value = "__custom__";
+  customOpt.textContent = "Custom model...";
+  els.setModelSelect.appendChild(customOpt);
+
+  const savedModel = data.settings.default_model || "";
+  if (!savedModel) {
+    els.setModelSelect.value = "";
+    els.setModelCustom.classList.add("hidden");
+    els.setModelCustom.value = "";
+  } else if (discoveredModels.some((m) => m.slug === savedModel)) {
+    els.setModelSelect.value = savedModel;
+    els.setModelCustom.classList.add("hidden");
+    els.setModelCustom.value = "";
+  } else {
+    els.setModelSelect.value = "__custom__";
+    els.setModelCustom.classList.remove("hidden");
+    els.setModelCustom.value = savedModel;
+  }
+
+  if (discoveredModels.length > 0) {
+    const ts = data.model_catalog?.fetched_at ? formatTime(data.model_catalog.fetched_at) : "";
+    els.modelSourceHint.textContent = `Loaded ${discoveredModels.length} models from local Codex cache${ts ? ` (${ts})` : ""}.`;
+  } else {
+    els.modelSourceHint.textContent = "Local models_cache.json not found or empty; choose Custom model to enter manually.";
+  }
+
+  populateEffortOptions(savedModel, data.settings.default_reasoning_effort || "");
+
+  els.setSyncWait.value = data.settings.sync_wait_sec !== null ? String(data.settings.sync_wait_sec) : "";
+  els.setSyncWait.placeholder = `Default: ${data.env_defaults.sync_wait_sec}`;
+  els.setHardTimeout.value = data.settings.hard_timeout_sec !== null ? String(data.settings.hard_timeout_sec) : "";
+  els.setHardTimeout.placeholder = `Default: ${data.env_defaults.hard_timeout_sec}`;
+  els.setAllowedRoots.value = (data.settings.allowed_roots ?? []).join("\n");
+}
+
+els.setModelSelect.onchange = () => {
+  const isCustom = els.setModelSelect.value === "__custom__";
+  els.setModelCustom.classList.toggle("hidden", !isCustom);
+  if (isCustom) {
+    els.setModelCustom.focus();
+  }
+  populateEffortOptions(getSelectedModelValue(), els.setEffort.value);
+};
+
+els.btnRefreshModels.onclick = () => {
+  setSettingsFeedback("Refreshing models...", "");
+  void loadSettings().then(() => setSettingsFeedback("Model list refreshed.", "ok"));
+};
+
+function setSettingsFeedback(msg: string, kind: "ok" | "err" | ""): void {
+  els.settingsFeedback.textContent = msg;
+  els.settingsFeedback.className = kind ? `settings-feedback ${kind}` : "settings-feedback";
+}
+
+async function loadSettings(): Promise<void> {
+  try {
+    const res = await app.callServerTool({ name: "app_get_settings", arguments: {} });
+    const data = parseToolResult<SettingsPayload>(res);
+    if (data) populateSettingsForm(data);
+  } catch {
+    setSettingsFeedback("Failed to load settings.", "err");
+  }
+}
+
+els.settingsForm.onsubmit = async (ev) => {
+  ev.preventDefault();
+  setSettingsFeedback("Saving...", "");
+  els.btnSaveSettings.disabled = true;
+  try {
+    const syncRaw = els.setSyncWait.value.trim();
+    const hardRaw = els.setHardTimeout.value.trim();
+    const roots = els.setAllowedRoots.value
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    const res = await app.callServerTool({
+      name: "app_save_settings",
+      arguments: {
+        default_model: getSelectedModelValue(),
+        default_reasoning_effort: els.setEffort.value,
+        sync_wait_sec: syncRaw === "" ? null : Number(syncRaw),
+        hard_timeout_sec: hardRaw === "" ? null : Number(hardRaw),
+        allowed_roots: roots,
+      },
+    });
+    const r = res as { isError?: boolean };
+    if (r?.isError) {
+      const errData = parseToolResult<{ message?: string }>(res);
+      setSettingsFeedback(errData?.message || "Invalid settings.", "err");
+      return;
+    }
+    const data = parseToolResult<SettingsPayload>(res);
+    if (data) populateSettingsForm(data);
+    setSettingsFeedback("Saved! Active immediately.", "ok");
+  } catch (err) {
+    setSettingsFeedback(err instanceof Error ? err.message : "Save failed.", "err");
+  } finally {
+    els.btnSaveSettings.disabled = false;
+  }
+};
+
+els.btnResetSettings.onclick = async () => {
+  setSettingsFeedback("Resetting...", "");
+  try {
+    const res = await app.callServerTool({
+      name: "app_save_settings",
+      arguments: {
+        default_model: "",
+        default_reasoning_effort: "",
+        sync_wait_sec: null,
+        hard_timeout_sec: null,
+        allowed_roots: [],
+      },
+    });
+    const data = parseToolResult<SettingsPayload>(res);
+    if (data) populateSettingsForm(data);
+    setSettingsFeedback("Reset to defaults.", "ok");
+  } catch {
+    setSettingsFeedback("Reset failed.", "err");
+  }
+};
 
 els.logFilter.oninput = () => renderRawLog();
 els.btnRefresh.onclick = async () => {

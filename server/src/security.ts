@@ -4,7 +4,21 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 
 export type PermissionProfile = "inspect" | "edit" | "extended";
-export type ReasoningEffort = "low" | "medium" | "high";
+export type ReasoningEffort = string;
+
+export interface DiscoveredModel {
+  slug: string;
+  display_name: string;
+  description: string;
+  default_reasoning_level: string;
+  supported_reasoning_levels: string[];
+}
+
+export interface ModelCatalogResult {
+  source_path: string;
+  fetched_at: string | null;
+  models: DiscoveredModel[];
+}
 
 export interface RuntimeConfig {
   stateDir: string;
@@ -13,6 +27,16 @@ export interface RuntimeConfig {
   hardTimeoutSec: number;
   codexBinHint: string;
   maxTasksPerProject: number;
+  defaultModel: string;
+  defaultReasoningEffort: ReasoningEffort | "";
+}
+
+export interface UserSettings {
+  default_model: string;
+  default_reasoning_effort: ReasoningEffort | "";
+  sync_wait_sec: number | null;
+  hard_timeout_sec: number | null;
+  allowed_roots: string[];
 }
 
 export interface ResolvedCodexCommand {
@@ -48,6 +72,103 @@ export function loadConfig(): RuntimeConfig {
     hardTimeoutSec: Number.isFinite(hardTimeoutRaw) && hardTimeoutRaw >= 30 ? hardTimeoutRaw : 600,
     codexBinHint: (process.env.CODEX_DELEGATE_CODEX_BIN ?? "codex").trim() || "codex",
     maxTasksPerProject: 30,
+    defaultModel: (process.env.CODEX_DELEGATE_DEFAULT_MODEL ?? "").trim(),
+    defaultReasoningEffort: parseReasoningEffort(process.env.CODEX_DELEGATE_DEFAULT_REASONING_EFFORT),
+  };
+}
+
+export function parseReasoningEffort(raw: unknown): ReasoningEffort | "" {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw.trim();
+  if (!cleaned) return "";
+  // Allow alphanumeric, hyphen, underscore to stay compatible with future Codex reasoning levels.
+  return /^[a-zA-Z0-9_-]{1,32}$/.test(cleaned) ? cleaned : "";
+}
+
+export function discoverCodexModels(): ModelCatalogResult {
+  const codexHomeEnv = (process.env.CODEX_HOME ?? "").trim();
+  const codexHome = codexHomeEnv
+    ? path.resolve(codexHomeEnv)
+    : path.join(os.homedir(), ".codex");
+  const cachePath = path.join(codexHome, "models_cache.json");
+
+  if (!fs.existsSync(cachePath)) {
+    return { source_path: cachePath, fetched_at: null, models: [] };
+  }
+
+  try {
+    const raw = JSON.parse(fs.readFileSync(cachePath, "utf8")) as {
+      fetched_at?: unknown;
+      models?: unknown;
+    };
+    const items = Array.isArray(raw.models) ? raw.models : [];
+    const models: DiscoveredModel[] = [];
+
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const m = item as Record<string, unknown>;
+      if (m.visibility !== undefined && m.visibility !== "list") continue;
+      const slug = typeof m.slug === "string" ? m.slug.trim() : "";
+      if (!slug) continue;
+      const displayName =
+        typeof m.display_name === "string" && m.display_name.trim()
+          ? m.display_name.trim()
+          : slug;
+      const description = typeof m.description === "string" ? m.description.trim() : "";
+      const defaultEffort =
+        typeof m.default_reasoning_level === "string" ? m.default_reasoning_level.trim() : "";
+      const effortsRaw = Array.isArray(m.supported_reasoning_levels)
+        ? m.supported_reasoning_levels
+        : [];
+      const efforts: string[] = [];
+      for (const lv of effortsRaw) {
+        if (typeof lv === "string" && lv.trim()) {
+          efforts.push(lv.trim());
+        } else if (lv && typeof lv === "object") {
+          const effort = (lv as Record<string, unknown>).effort;
+          if (typeof effort === "string" && effort.trim()) {
+            efforts.push(effort.trim());
+          }
+        }
+      }
+      models.push({
+        slug,
+        display_name: displayName,
+        description,
+        default_reasoning_level: defaultEffort,
+        supported_reasoning_levels: efforts,
+      });
+    }
+
+    return {
+      source_path: cachePath,
+      fetched_at: typeof raw.fetched_at === "string" ? raw.fetched_at : null,
+      models,
+    };
+  } catch {
+    return { source_path: cachePath, fetched_at: null, models: [] };
+  }
+}
+
+export function resolveEffectiveConfig(base: RuntimeConfig, settings: UserSettings): RuntimeConfig {
+  const customRoots = settings.allowed_roots
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => normalizeForCompare(safeRealpath(p)));
+
+  return {
+    ...base,
+    allowedRoots: customRoots.length > 0 ? customRoots : base.allowedRoots,
+    syncWaitSec:
+      settings.sync_wait_sec !== null && Number.isFinite(settings.sync_wait_sec) && settings.sync_wait_sec >= 0
+        ? settings.sync_wait_sec
+        : base.syncWaitSec,
+    hardTimeoutSec:
+      settings.hard_timeout_sec !== null && Number.isFinite(settings.hard_timeout_sec) && settings.hard_timeout_sec >= 30
+        ? settings.hard_timeout_sec
+        : base.hardTimeoutSec,
+    defaultModel: settings.default_model.trim() || base.defaultModel,
+    defaultReasoningEffort: settings.default_reasoning_effort || base.defaultReasoningEffort,
   };
 }
 

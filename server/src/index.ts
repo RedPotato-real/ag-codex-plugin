@@ -1,9 +1,11 @@
 import fs from "node:fs";
+import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import {
+  discoverCodexModels,
   loadConfig,
   resolveCodexCommand,
   SecurityValidationError,
@@ -20,6 +22,7 @@ const MONITOR_MIME = "text/html;profile=mcp-app";
 
 const config = loadConfig();
 const store = new StateStore(config);
+store.reconcileStaleRunningTasks();
 const manager = new JobManager(config, store);
 
 function jsonResult(data: unknown, isError = false) {
@@ -140,7 +143,7 @@ server.registerTool(
   },
   async (input) => {
     try {
-      const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, config, "cwd") : undefined;
+      const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd") : undefined;
       const dashboard = manager.getDashboard(safeCwd, 20);
       const snapshot = manager.pollForApp({
         jobId: input.job_id,
@@ -192,7 +195,7 @@ server.registerTool(
   },
   async (input) => {
     try {
-      const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, config, "cwd") : undefined;
+      const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd") : undefined;
       const dashboard = manager.getDashboard(safeCwd, input.limit ?? 20);
       return {
         content: [{ type: "text" as const, text: JSON.stringify(dashboard) }],
@@ -221,7 +224,7 @@ server.registerTool(
   },
   async (input) => {
     try {
-      const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, config, "cwd") : undefined;
+      const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd") : undefined;
       const snapshot = manager.pollForApp({
         jobId: input.job_id,
         cwd: safeCwd,
@@ -253,7 +256,7 @@ server.registerTool(
   },
   async (input) => {
     try {
-      const cwd = validateDirectoryPath(input.cwd, config, "cwd");
+      const cwd = validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd");
       const meta = store.readMeta(cwd, input.task_id);
       if (!meta) {
         return jsonResult({ error_kind: "not_found", message: `Task not found: ${input.task_id}` }, true);
@@ -299,19 +302,124 @@ server.registerTool(
   }
 );
 
+function buildSettingsPayload() {
+  const settings = store.readSettings();
+  const effective = manager.getEffectiveConfig();
+  const catalog = discoverCodexModels();
+  return {
+    settings,
+    settings_path: store.settingsPath(),
+    model_catalog: catalog,
+    env_defaults: {
+      default_model: config.defaultModel,
+      default_reasoning_effort: config.defaultReasoningEffort,
+      sync_wait_sec: config.syncWaitSec,
+      hard_timeout_sec: config.hardTimeoutSec,
+      allowed_roots: config.allowedRoots,
+    },
+    effective: {
+      default_model: effective.defaultModel,
+      default_reasoning_effort: effective.defaultReasoningEffort,
+      sync_wait_sec: effective.syncWaitSec,
+      hard_timeout_sec: effective.hardTimeoutSec,
+      allowed_roots: effective.allowedRoots,
+    },
+  };
+}
+
+server.registerTool(
+  "codex_list_models",
+  {
+    title: "List Available Codex Models",
+    description:
+      "Dynamically read visible Codex models and their supported reasoning efforts from local $CODEX_HOME/models_cache.json (no hardcoded list).",
+    inputSchema: {},
+  },
+  async () => {
+    const catalog = discoverCodexModels();
+    return jsonResult(catalog);
+  }
+);
+
+server.registerTool(
+  "app_get_settings",
+  {
+    title: "Get Codex Delegate Settings",
+    description: "App-only tool: read persisted UI settings and effective runtime configuration.",
+    inputSchema: {},
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async () => {
+    const payload = buildSettingsPayload();
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+      structuredContent: payload as unknown as Record<string, unknown>,
+    };
+  }
+);
+
+server.registerTool(
+  "app_save_settings",
+  {
+    title: "Save Codex Delegate Settings",
+    description: "App-only tool: save UI settings to settings.json (takes effect immediately without restart).",
+    inputSchema: {
+      default_model: z.string().default(""),
+      default_reasoning_effort: z.string().regex(/^[a-zA-Z0-9_-]{0,32}$/).default(""),
+      sync_wait_sec: z.number().min(0).max(600).nullable().default(null),
+      hard_timeout_sec: z.number().min(30).max(3600).nullable().default(null),
+      allowed_roots: z.array(z.string()).default([]),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async (input) => {
+    try {
+      const cleanedRoots = input.allowed_roots.map((r) => r.trim()).filter(Boolean);
+      for (const root of cleanedRoots) {
+        if (!path.isAbsolute(root)) {
+          return jsonResult(
+            { error_kind: "invalid_input", message: `Allowed root must be an absolute path: ${root}` },
+            true
+          );
+        }
+      }
+      store.saveSettings({
+        default_model: input.default_model,
+        default_reasoning_effort: input.default_reasoning_effort,
+        sync_wait_sec: input.sync_wait_sec,
+        hard_timeout_sec: input.hard_timeout_sec,
+        allowed_roots: cleanedRoots,
+      });
+      const payload = buildSettingsPayload();
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
 server.tool(
   "codex_check_env",
   "Check local Codex CLI installation, executable resolution, version, and MCP server configuration.",
   {},
   async () => {
-    const resolved = resolveCodexCommand(config.codexBinHint);
+    const eff = manager.getEffectiveConfig();
+    const resolved = resolveCodexCommand(eff.codexBinHint);
     if (!resolved) {
       return jsonResult(
         {
           installed: false,
-          codex_bin_hint: config.codexBinHint,
-          state_dir: config.stateDir,
-          allowed_roots: config.allowedRoots,
+          codex_bin_hint: eff.codexBinHint,
+          state_dir: eff.stateDir,
+          settings_path: store.settingsPath(),
+          allowed_roots: eff.allowedRoots,
           message: "Codex CLI not found on PATH. Install @openai/codex or set CODEX_DELEGATE_CODEX_BIN.",
         },
         true
@@ -339,10 +447,13 @@ server.tool(
       binary_kind: resolved.kind,
       version,
       exec_flags_compatible: execHelpOk,
-      state_dir: config.stateDir,
-      allowed_roots: config.allowedRoots,
-      sync_wait_sec: config.syncWaitSec,
-      hard_timeout_sec: config.hardTimeoutSec,
+      state_dir: eff.stateDir,
+      settings_path: store.settingsPath(),
+      default_model: eff.defaultModel || "(inherit config.toml)",
+      default_reasoning_effort: eff.defaultReasoningEffort || "(inherit config.toml)",
+      allowed_roots: eff.allowedRoots,
+      sync_wait_sec: eff.syncWaitSec,
+      hard_timeout_sec: eff.hardTimeoutSec,
     });
   }
 );
@@ -367,7 +478,11 @@ server.tool(
       .optional()
       .describe("Allow running outside a Git repository (only allowed with profile='extended')."),
     model: z.string().optional().describe("Optional Codex model override."),
-    reasoning_effort: z.enum(["low", "medium", "high"]).optional().describe("Optional reasoning effort override."),
+    reasoning_effort: z
+      .string()
+      .regex(/^[a-zA-Z0-9_-]{1,32}$/)
+      .optional()
+      .describe("Optional reasoning effort override (e.g. low, medium, high, xhigh, max, ultra)."),
     wait_seconds: z.number().min(0).max(600).optional().describe("Seconds to wait synchronously before returning running status."),
   },
   async (input) => {
@@ -377,7 +492,7 @@ server.tool(
         profile: input.profile,
         addDirs: input.add_dirs,
         skipGitRepoCheck: input.skip_git_repo_check,
-        config,
+        config: manager.getEffectiveConfig(),
       });
       const result = await manager.startNewTask({
         cwd: validated.cwd,
@@ -410,12 +525,16 @@ server.tool(
       .optional()
       .describe("Optional profile override; defaults to the task's previous profile."),
     model: z.string().optional().describe("Optional Codex model override."),
-    reasoning_effort: z.enum(["low", "medium", "high"]).optional().describe("Optional reasoning effort override."),
+    reasoning_effort: z
+      .string()
+      .regex(/^[a-zA-Z0-9_-]{1,32}$/)
+      .optional()
+      .describe("Optional reasoning effort override (e.g. low, medium, high, xhigh, max, ultra)."),
     wait_seconds: z.number().min(0).max(600).optional().describe("Seconds to wait synchronously before returning running status."),
   },
   async (input) => {
     try {
-      const cwd = validateDirectoryPath(input.cwd, config, "cwd");
+      const cwd = validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd");
       if (!input.task_id && !input.thread_id) {
         return jsonResult({ error_kind: "invalid_input", message: "Either task_id or thread_id is required." }, true);
       }
@@ -426,7 +545,7 @@ server.tool(
         cwd,
         profile: effectiveProfile,
         skipGitRepoCheck: effectiveSkipGit,
-        config,
+        config: manager.getEffectiveConfig(),
       });
       const result = await manager.resumeTask({
         cwd: validated.cwd,
@@ -489,7 +608,7 @@ server.tool(
   },
   async (input) => {
     try {
-      const cwd = validateDirectoryPath(input.cwd, config, "cwd");
+      const cwd = validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd");
       return jsonResult({ cwd, tasks: store.listTasks(cwd, input.limit) });
     } catch (err) {
       return handleError(err);
@@ -508,7 +627,7 @@ server.tool(
   },
   async (input) => {
     try {
-      const cwd = validateDirectoryPath(input.cwd, config, "cwd");
+      const cwd = validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd");
       const meta = store.readMeta(cwd, input.task_id);
       if (!meta) {
         return jsonResult({ error_kind: "not_found", message: `Task not found: ${input.task_id}` }, true);

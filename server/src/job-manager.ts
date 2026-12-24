@@ -6,6 +6,7 @@ import {
   isInsideGitRepo,
   normalizeForCompare,
   resolveCodexCommand,
+  resolveEffectiveConfig,
   type PermissionProfile,
   type ReasoningEffort,
   type RuntimeConfig,
@@ -152,9 +153,13 @@ export class JobManager {
   private readonly writeLocks = new Map<string, string>(); // normalized cwd -> jobId
 
   constructor(
-    private readonly config: RuntimeConfig,
+    private readonly baseConfig: RuntimeConfig,
     private readonly store: StateStore
   ) {}
+
+  getEffectiveConfig(): RuntimeConfig {
+    return resolveEffectiveConfig(this.baseConfig, this.store.readSettings());
+  }
 
   private acquireWriteLock(cwd: string, jobId: string): void {
     const key = normalizeForCompare(cwd);
@@ -185,10 +190,11 @@ export class JobManager {
     reasoningEffort?: ReasoningEffort;
     waitSeconds?: number;
   }): Promise<JobResponse> {
-    const resolved = resolveCodexCommand(this.config.codexBinHint);
+    const cfg = this.getEffectiveConfig();
+    const resolved = resolveCodexCommand(cfg.codexBinHint);
     if (!resolved) {
       throw new Error(
-        `Codex CLI executable not found (hint: '${this.config.codexBinHint}'). Ensure codex is on PATH or set CODEX_DELEGATE_CODEX_BIN.`
+        `Codex CLI executable not found (hint: '${cfg.codexBinHint}'). Ensure codex is on PATH or set CODEX_DELEGATE_CODEX_BIN.`
       );
     }
 
@@ -215,14 +221,16 @@ export class JobManager {
     }
 
     const lastMessageFile = this.store.lastMessagePath(params.cwd, meta.task_id, meta.round);
+    const effectiveModel = params.model?.trim() || cfg.defaultModel || undefined;
+    const effectiveEffort = params.reasoningEffort || (cfg.defaultReasoningEffort || undefined);
     const args = buildCodexRunArgs({
       cwd: params.cwd,
       profile: params.profile,
       addDirs: params.addDirs,
       skipGitRepoCheck: params.skipGitRepoCheck,
       lastMessageFile,
-      model: params.model,
-      reasoningEffort: params.reasoningEffort,
+      model: effectiveModel,
+      reasoningEffort: effectiveEffort,
     });
 
     return this.launchAndTrack({
@@ -234,7 +242,8 @@ export class JobManager {
       promptMarkdown: params.specMarkdown,
       lastMessageFile,
       holdsWriteLock,
-      waitSeconds: params.waitSeconds ?? this.config.syncWaitSec,
+      waitSeconds: params.waitSeconds ?? cfg.syncWaitSec,
+      hardTimeoutSec: cfg.hardTimeoutSec,
     });
   }
 
@@ -249,10 +258,11 @@ export class JobManager {
     reasoningEffort?: ReasoningEffort;
     waitSeconds?: number;
   }): Promise<JobResponse> {
-    const resolved = resolveCodexCommand(this.config.codexBinHint);
+    const cfg = this.getEffectiveConfig();
+    const resolved = resolveCodexCommand(cfg.codexBinHint);
     if (!resolved) {
       throw new Error(
-        `Codex CLI executable not found (hint: '${this.config.codexBinHint}'). Ensure codex is on PATH or set CODEX_DELEGATE_CODEX_BIN.`
+        `Codex CLI executable not found (hint: '${cfg.codexBinHint}'). Ensure codex is on PATH or set CODEX_DELEGATE_CODEX_BIN.`
       );
     }
 
@@ -301,13 +311,15 @@ export class JobManager {
     }
 
     const lastMessageFile = this.store.lastMessagePath(params.cwd, meta.task_id, meta.round);
+    const effectiveModel = params.model?.trim() || cfg.defaultModel || undefined;
+    const effectiveEffort = params.reasoningEffort || (cfg.defaultReasoningEffort || undefined);
     const args = buildCodexResumeArgs({
       threadId,
       profile,
       skipGitRepoCheck,
       lastMessageFile,
-      model: params.model,
-      reasoningEffort: params.reasoningEffort,
+      model: effectiveModel,
+      reasoningEffort: effectiveEffort,
     });
 
     return this.launchAndTrack({
@@ -319,7 +331,8 @@ export class JobManager {
       promptMarkdown: params.feedbackMarkdown,
       lastMessageFile,
       holdsWriteLock,
-      waitSeconds: params.waitSeconds ?? this.config.syncWaitSec,
+      waitSeconds: params.waitSeconds ?? cfg.syncWaitSec,
+      hardTimeoutSec: cfg.hardTimeoutSec,
     });
   }
 
@@ -333,6 +346,7 @@ export class JobManager {
     lastMessageFile: string;
     holdsWriteLock: boolean;
     waitSeconds: number;
+    hardTimeoutSec: number;
   }): Promise<JobResponse> {
     const logPath = this.store.logPath(params.meta.cwd, params.meta.task_id);
     const handle = startCodexProcess({
@@ -342,7 +356,7 @@ export class JobManager {
       promptMarkdown: params.promptMarkdown,
       logPath,
       lastMessageFile: params.lastMessageFile,
-      hardTimeoutSec: this.config.hardTimeoutSec,
+      hardTimeoutSec: params.hardTimeoutSec,
       round: params.meta.round,
       onThreadId: (tid) => {
         params.meta.thread_id = tid;
