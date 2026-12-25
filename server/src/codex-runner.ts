@@ -6,6 +6,7 @@ export type CodexErrorKind =
   | "sandbox_denied"
   | "network_disabled"
   | "auth_required"
+  | "idle_timeout"
   | "timeout"
   | "cancelled"
   | "cli_error"
@@ -33,7 +34,9 @@ export interface RunningCodexHandle {
   cancel: () => void;
   getRecentEvents: (tailLines: number) => string[];
   getStructuredEvents: (tailLines: number) => StructuredEvent[];
+  getEventsSince: (cursor: number, maxItems?: number) => { events: string[]; nextCursor: number };
   getThreadId: () => string | null;
+  getIdleSec: () => number;
 }
 
 function escapeCmdArg(arg: string): string {
@@ -126,13 +129,14 @@ function extractTextFromEvent(obj: Record<string, unknown>): string | null {
 
 function classifyError(
   exitCode: number | null,
-  timedOut: boolean,
+  timeoutKind: "idle" | "hard" | null,
   cancelled: boolean,
   stderrText: string,
   recentLines: string[]
 ): CodexErrorKind {
   if (cancelled) return "cancelled";
-  if (timedOut) return "timeout";
+  if (timeoutKind === "idle") return "idle_timeout";
+  if (timeoutKind === "hard") return "timeout";
   if (exitCode === 0) return null;
 
   const combined = `${stderrText}\n${recentLines.join("\n")}`.toLowerCase();
@@ -189,6 +193,7 @@ export function startCodexProcess(params: {
   promptMarkdown: string;
   logPath: string;
   lastMessageFile: string;
+  idleTimeoutSec: number;
   hardTimeoutSec: number;
   round: number;
   onThreadId?: (threadId: string) => void;
@@ -202,16 +207,38 @@ export function startCodexProcess(params: {
   let lastTextFallback = "";
   let stdoutBuffer = "";
   let stderrBuffer = "";
-  const recentEvents: StructuredEvent[] = [];
-  let timedOut = false;
+  const recentEvents: Array<StructuredEvent & { seq: number }> = [];
+  let nextSeq = 0;
+  let timeoutKind: "idle" | "hard" | null = null;
   let cancelled = false;
+  let idleHandle: NodeJS.Timeout | null = null;
+  let lastActivityAt = startedAt;
 
   const pushRecent = (kind: StructuredEvent["kind"], text: string) => {
-    recentEvents.push({ ts: new Date().toISOString(), kind, text });
+    recentEvents.push({ seq: ++nextSeq, ts: new Date().toISOString(), kind, text });
     if (recentEvents.length > 120) recentEvents.shift();
   };
 
+  const resetIdleTimer = () => {
+    lastActivityAt = Date.now();
+    if (idleHandle) {
+      clearTimeout(idleHandle);
+      idleHandle = null;
+    }
+    if (params.idleTimeoutSec <= 0 || timeoutKind || cancelled) return;
+    idleHandle = setTimeout(() => {
+      if (timeoutKind || cancelled) return;
+      timeoutKind = "idle";
+      pushRecent(
+        "system",
+        `Idle timeout reached (${params.idleTimeoutSec}s with no output), terminating process tree.`
+      );
+      killProcessTree(child.pid);
+    }, params.idleTimeoutSec * 1000);
+  };
+
   pushRecent("system", `Round ${params.round} started`);
+  resetIdleTimer();
 
   const handleStdoutLine = (line: string) => {
     const trimmed = line.trim();
@@ -234,6 +261,7 @@ export function startCodexProcess(params: {
   };
 
   child.stdout?.on("data", (chunk: Buffer) => {
+    if (chunk.length > 0) resetIdleTimer();
     const text = chunk.toString("utf8");
     logStream.write(text);
     stdoutBuffer += text;
@@ -246,6 +274,7 @@ export function startCodexProcess(params: {
   });
 
   child.stderr?.on("data", (chunk: Buffer) => {
+    if (chunk.length > 0) resetIdleTimer();
     const text = chunk.toString("utf8");
     logStream.write(`[stderr] ${text}`);
     stderrBuffer += text;
@@ -256,15 +285,23 @@ export function startCodexProcess(params: {
     if (line) pushRecent("stderr", line.slice(0, 200));
   });
 
-  const timeoutHandle = setTimeout(() => {
-    timedOut = true;
-    pushRecent("system", `Hard timeout reached (${params.hardTimeoutSec}s), terminating process tree.`);
-    killProcessTree(child.pid);
-  }, params.hardTimeoutSec * 1000);
+  const timeoutHandle =
+    params.hardTimeoutSec > 0
+      ? setTimeout(() => {
+          if (timeoutKind || cancelled) return;
+          timeoutKind = "hard";
+          pushRecent("system", `Hard timeout reached (${params.hardTimeoutSec}s), terminating process tree.`);
+          killProcessTree(child.pid);
+        }, params.hardTimeoutSec * 1000)
+      : null;
 
   const cancel = () => {
     if (cancelled) return;
     cancelled = true;
+    if (idleHandle) {
+      clearTimeout(idleHandle);
+      idleHandle = null;
+    }
     pushRecent("system", "Cancelled by user/Antigravity.");
     killProcessTree(child.pid);
   };
@@ -280,7 +317,11 @@ export function startCodexProcess(params: {
 
   const promise = new Promise<CodexRunResult>((resolve) => {
     const finish = (exitCode: number | null) => {
-      clearTimeout(timeoutHandle);
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (idleHandle) {
+        clearTimeout(idleHandle);
+        idleHandle = null;
+      }
       if (stdoutBuffer.trim()) handleStdoutLine(stdoutBuffer);
       const durationSec = Math.round(((Date.now() - startedAt) / 1000) * 10) / 10;
 
@@ -296,10 +337,16 @@ export function startCodexProcess(params: {
         summary = lastTextFallback.trim();
       }
       if (!summary) {
-        summary =
-          exitCode === 0
-            ? "Codex completed with exit code 0 (no final message captured)."
-            : stderrBuffer.trim().slice(-600) || `Codex exited with code ${exitCode ?? "unknown"}.`;
+        if (timeoutKind === "idle") {
+          summary = `Idle timeout reached (${params.idleTimeoutSec}s with no output). Process tree terminated.`;
+        } else if (timeoutKind === "hard") {
+          summary = `Hard timeout reached (${params.hardTimeoutSec}s). Process tree terminated.`;
+        } else {
+          summary =
+            exitCode === 0
+              ? "Codex completed with exit code 0 (no final message captured)."
+              : stderrBuffer.trim().slice(-600) || `Codex exited with code ${exitCode ?? "unknown"}.`;
+        }
       }
       if (summary.length > 4000) {
         summary = `${summary.slice(0, 4000)}\n...(truncated; see raw.log)`;
@@ -307,7 +354,7 @@ export function startCodexProcess(params: {
 
       const errorKind = classifyError(
         exitCode,
-        timedOut,
+        timeoutKind,
         cancelled,
         stderrBuffer,
         recentEvents.map((e) => e.text)
@@ -323,7 +370,7 @@ export function startCodexProcess(params: {
         threadId,
         summary,
         errorKind,
-        timedOut,
+        timedOut: timeoutKind !== null,
         cancelled,
         durationSec,
       });
@@ -344,7 +391,17 @@ export function startCodexProcess(params: {
     cancel,
     getRecentEvents: (tailLines: number) =>
       recentEvents.slice(-Math.max(1, tailLines)).map((e) => e.text),
-    getStructuredEvents: (tailLines: number) => recentEvents.slice(-Math.max(1, tailLines)),
+    getStructuredEvents: (tailLines: number) =>
+      recentEvents.slice(-Math.max(1, tailLines)).map(({ ts, kind, text }) => ({ ts, kind, text })),
+    getEventsSince: (cursor: number, maxItems = 8) => {
+      const fresh = recentEvents.filter((e) => e.seq > cursor);
+      const sliced = fresh.slice(-Math.max(1, maxItems));
+      return {
+        events: sliced.map((e) => `[${e.kind}] ${e.text}`),
+        nextCursor: nextSeq,
+      };
+    },
     getThreadId: () => threadId,
+    getIdleSec: () => Math.round(((Date.now() - lastActivityAt) / 1000) * 10) / 10,
   };
 }

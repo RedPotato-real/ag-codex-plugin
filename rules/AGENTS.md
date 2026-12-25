@@ -14,5 +14,7 @@ When delegating work through the `codex-delegate-mcp` tools:
    - When the user asks to continue a previous task in a new conversation, call `codex_list_tasks` and `codex_get_task` first to restore `spec.md`, progress rounds, and `thread_id`.
 5. **Respect retry limits**:
    - Limit automatic `codex_resume` rework loops to at most 3 rounds. If the same failure repeats or Codex drifts off track, revise the spec and start a fresh task or escalate to the user.
-6. **Surface live monitor for background runs**:
+6. **Surface live monitor and honor execution mode**:
    - Whenever `codex_run` or `codex_resume` starts a background run (returns `status: "running"`), call `codex_open_monitor` with `{ cwd, task_id, job_id }` so the user can track Codex progress live in the side pane.
+   - If the tool returns `next_action: "handoff_to_monitor"`, **do not poll** with `codex_job_status`—end the turn so zero Antigravity quota is burned while Codex runs, and let the user trigger verification from the monitor pane when ready.
+   - If the tool returns `next_action: "poll_again"`, poll with `codex_job_status({ job_id })` without overriding `wait_seconds` (honoring `poll_interval_sec`), inspect incremental `new_events`, `idle_sec`, and `sensitive_files_touched`, and call `codex_cancel_job` early if Codex loops, hits offline/sandbox blockers, or edits sensitive files out of scope.

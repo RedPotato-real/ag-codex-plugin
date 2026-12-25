@@ -7,6 +7,7 @@ import {
   normalizeForCompare,
   resolveCodexCommand,
   resolveEffectiveConfig,
+  type ExecutionMode,
   type PermissionProfile,
   type ReasoningEffort,
   type RuntimeConfig,
@@ -16,7 +17,13 @@ import {
   type RunningCodexHandle,
   type StructuredEvent,
 } from "./codex-runner.js";
-import { StateStore, type GlobalTaskIndexEntry, type TaskMeta, type TaskStatus } from "./state-store.js";
+import {
+  StateStore,
+  type GlobalTaskIndexEntry,
+  type PersistedEvent,
+  type TaskMeta,
+  type TaskStatus,
+} from "./state-store.js";
 
 export interface ActiveJobSummary {
   job_id: string;
@@ -31,6 +38,15 @@ export interface ActiveJobSummary {
   started_at: string;
 }
 
+export interface ActiveRoundSnapshot {
+  round: number;
+  type: "run" | "resume";
+  prompt_markdown: string;
+  events: StructuredEvent[];
+  duration_sec: number;
+  status: "running";
+}
+
 export interface AppPollSnapshot {
   found: boolean;
   status: "running" | TaskStatus | "idle";
@@ -40,6 +56,7 @@ export interface AppPollSnapshot {
   cwd: string | null;
   profile: PermissionProfile | null;
   round: number | null;
+  rounds_count: number;
   thread_id: string | null;
   duration_sec: number;
   summary: string;
@@ -47,7 +64,8 @@ export interface AppPollSnapshot {
   git_diff_stat: string | null;
   error_kind: string | null;
   log_path: string | null;
-  events: StructuredEvent[];
+  events: PersistedEvent[];
+  active_round: ActiveRoundSnapshot | null;
   log_chunk: string;
   log_next_offset: number;
   log_total_bytes: number;
@@ -61,11 +79,18 @@ export interface JobResponse {
   thread_id: string | null;
   exit_code: number | null;
   duration_sec: number;
+  idle_sec?: number;
+  execution_mode?: ExecutionMode;
+  next_action?: "handoff_to_monitor" | "poll_again";
+  poll_interval_sec?: number;
   summary: string;
-  changed_files: string[];
-  git_diff_stat: string | null;
+  changed_files?: string[];
+  changed_files_count?: number;
+  sensitive_files_touched?: string[];
+  git_diff_stat?: string | null;
   error_kind: string | null;
   log_path: string;
+  new_events?: string[];
   recent_events?: string[];
 }
 
@@ -75,12 +100,28 @@ interface ActiveJob {
   title: string;
   cwd: string;
   round: number;
+  type: "run" | "resume";
+  promptMarkdown: string;
   profile: PermissionProfile;
   startedAt: number;
+  lastPolledCursor: number;
   handle: RunningCodexHandle;
   done: Promise<JobResponse>;
   finalResponse: JobResponse | null;
   holdsWriteLock: boolean;
+}
+
+const SENSITIVE_FILE_PATTERNS = [
+  /(^|\/)\.env(\.|$)/i,
+  /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|cargo\.lock)$/i,
+  /(^|\/)\.github\//i,
+];
+
+function findSensitiveFiles(files: string[]): string[] {
+  return files.filter((f) => {
+    const norm = f.replace(/\\/g, "/");
+    return SENSITIVE_FILE_PATTERNS.some((re) => re.test(norm));
+  });
 }
 
 function makeJobId(): string {
@@ -243,6 +284,7 @@ export class JobManager {
       lastMessageFile,
       holdsWriteLock,
       waitSeconds: params.waitSeconds ?? cfg.syncWaitSec,
+      idleTimeoutSec: cfg.idleTimeoutSec,
       hardTimeoutSec: cfg.hardTimeoutSec,
     });
   }
@@ -332,6 +374,7 @@ export class JobManager {
       lastMessageFile,
       holdsWriteLock,
       waitSeconds: params.waitSeconds ?? cfg.syncWaitSec,
+      idleTimeoutSec: cfg.idleTimeoutSec,
       hardTimeoutSec: cfg.hardTimeoutSec,
     });
   }
@@ -346,6 +389,7 @@ export class JobManager {
     lastMessageFile: string;
     holdsWriteLock: boolean;
     waitSeconds: number;
+    idleTimeoutSec: number;
     hardTimeoutSec: number;
   }): Promise<JobResponse> {
     const logPath = this.store.logPath(params.meta.cwd, params.meta.task_id);
@@ -356,6 +400,7 @@ export class JobManager {
       promptMarkdown: params.promptMarkdown,
       logPath,
       lastMessageFile: params.lastMessageFile,
+      idleTimeoutSec: params.idleTimeoutSec,
       hardTimeoutSec: params.hardTimeoutSec,
       round: params.meta.round,
       onThreadId: (tid) => {
@@ -386,7 +431,9 @@ export class JobManager {
         thread_id: params.meta.thread_id,
         status,
         exit_code: res.exitCode,
+        prompt_markdown: params.promptMarkdown,
         summary: res.summary,
+        events: handle.getStructuredEvents(80),
         changed_files: gitSummary.changedFiles,
         git_diff_stat: gitSummary.diffStat,
         error_kind: res.errorKind,
@@ -423,8 +470,11 @@ export class JobManager {
       title: params.meta.title,
       cwd: params.meta.cwd,
       round: params.meta.round,
+      type: params.type,
+      promptMarkdown: params.promptMarkdown,
       profile: params.meta.profile,
       startedAt,
+      lastPolledCursor: 0,
       handle,
       done,
       finalResponse: null,
@@ -435,6 +485,12 @@ export class JobManager {
     const finished = await waitWithTimeout(done, params.waitSeconds);
     if (finished) return finished;
 
+    const liveGit = getGitDiffSummary(params.meta.cwd);
+    const eff = this.getEffectiveConfig();
+    const delta = handle.getEventsSince(job.lastPolledCursor, 8);
+    job.lastPolledCursor = delta.nextCursor;
+    const sensitive = findSensitiveFiles(liveGit.changedFiles);
+    const nextAction = eff.executionMode === "handoff" ? "handoff_to_monitor" : "poll_again";
     return {
       status: "running",
       task_id: params.meta.task_id,
@@ -443,16 +499,23 @@ export class JobManager {
       thread_id: handle.getThreadId() ?? params.meta.thread_id,
       exit_code: null,
       duration_sec: Math.round(((Date.now() - startedAt) / 1000) * 10) / 10,
-      summary: "Task is still running in the background. Poll with codex_job_status.",
-      changed_files: [],
-      git_diff_stat: null,
+      idle_sec: handle.getIdleSec(),
+      execution_mode: eff.executionMode,
+      next_action: nextAction,
+      poll_interval_sec: eff.pollIntervalSec,
+      summary:
+        nextAction === "handoff_to_monitor"
+          ? "Running in background. Call codex_open_monitor and END your turn without polling (zero AGY quota burn). The user will watch in the side pane and trigger verification when ready."
+          : "Running in background. Call codex_open_monitor, inspect new_events/idle_sec/sensitive_files_touched, and poll with codex_job_status.",
+      changed_files_count: liveGit.changedFiles.length,
+      sensitive_files_touched: sensitive,
       error_kind: null,
       log_path: logPath,
-      recent_events: handle.getRecentEvents(10),
+      new_events: delta.events,
     };
   }
 
-  async getJobStatus(jobId: string, waitSeconds = 30, tailLines = 20): Promise<JobResponse> {
+  async getJobStatus(jobId: string, waitSeconds?: number, tailLines = 8): Promise<JobResponse> {
     const job = this.jobs.get(jobId);
     if (!job) {
       throw new Error(`Unknown job_id: ${jobId}`);
@@ -461,9 +524,16 @@ export class JobManager {
       return job.finalResponse;
     }
 
-    const finished = await waitWithTimeout(job.done, waitSeconds);
+    const eff = this.getEffectiveConfig();
+    const effectiveWait = waitSeconds ?? eff.pollIntervalSec;
+    const finished = await waitWithTimeout(job.done, effectiveWait);
     if (finished) return finished;
 
+    const liveGit = getGitDiffSummary(job.cwd);
+    const delta = job.handle.getEventsSince(job.lastPolledCursor, tailLines);
+    job.lastPolledCursor = delta.nextCursor;
+    const sensitive = findSensitiveFiles(liveGit.changedFiles);
+    const nextAction = eff.executionMode === "handoff" ? "handoff_to_monitor" : "poll_again";
     return {
       status: "running",
       task_id: job.taskId,
@@ -472,12 +542,19 @@ export class JobManager {
       thread_id: job.handle.getThreadId(),
       exit_code: null,
       duration_sec: Math.round(((Date.now() - job.startedAt) / 1000) * 10) / 10,
-      summary: "Task is still running.",
-      changed_files: [],
-      git_diff_stat: null,
+      idle_sec: job.handle.getIdleSec(),
+      execution_mode: eff.executionMode,
+      next_action: nextAction,
+      poll_interval_sec: eff.pollIntervalSec,
+      summary:
+        nextAction === "handoff_to_monitor"
+          ? "Still running in background. Handoff to Codex Monitor side pane and stop polling."
+          : "Still running. Review new_events, idle_sec, and sensitive_files_touched before continuing.",
+      changed_files_count: liveGit.changedFiles.length,
+      sensitive_files_touched: sensitive,
       error_kind: null,
       log_path: this.store.logPath(job.cwd, job.taskId),
-      recent_events: job.handle.getRecentEvents(tailLines),
+      new_events: delta.events,
     };
   }
 
@@ -510,6 +587,16 @@ export class JobManager {
       error_kind: "cancelled",
       log_path: this.store.logPath(job.cwd, job.taskId),
     };
+  }
+
+  isTaskRunning(cwd: string, taskId: string): boolean {
+    const norm = normalizeForCompare(cwd);
+    for (const job of this.jobs.values()) {
+      if (!job.finalResponse && job.taskId === taskId && normalizeForCompare(job.cwd) === norm) {
+        return true;
+      }
+    }
+    return false;
   }
 
   listActiveJobs(cwdFilter?: string): ActiveJobSummary[] {
@@ -578,6 +665,8 @@ export class JobManager {
     if (job) {
       const logChunk = this.store.readLogChunk(job.cwd, job.taskId, params.logOffset ?? 0);
       const fin = job.finalResponse;
+      const persistedRounds = this.store.readRounds(job.cwd, job.taskId);
+      const elapsedSec = Math.round(((Date.now() - job.startedAt) / 1000) * 10) / 10;
       return {
         found: true,
         status: fin ? fin.status : "running",
@@ -587,16 +676,25 @@ export class JobManager {
         cwd: job.cwd,
         profile: job.profile,
         round: job.round,
+        rounds_count: persistedRounds.length,
         thread_id: fin ? fin.thread_id : job.handle.getThreadId(),
-        duration_sec: fin
-          ? fin.duration_sec
-          : Math.round(((Date.now() - job.startedAt) / 1000) * 10) / 10,
+        duration_sec: fin ? fin.duration_sec : elapsedSec,
         summary: fin ? fin.summary : "Running...",
-        changed_files: fin ? fin.changed_files : [],
-        git_diff_stat: fin ? fin.git_diff_stat : null,
+        changed_files: fin ? (fin.changed_files ?? []) : [],
+        git_diff_stat: fin ? (fin.git_diff_stat ?? null) : null,
         error_kind: fin ? fin.error_kind : null,
         log_path: this.store.logPath(job.cwd, job.taskId),
         events: job.handle.getStructuredEvents(80),
+        active_round: fin
+          ? null
+          : {
+              round: job.round,
+              type: job.type,
+              prompt_markdown: job.promptMarkdown,
+              events: job.handle.getStructuredEvents(80),
+              duration_sec: elapsedSec,
+              status: "running",
+            },
         log_chunk: logChunk.chunk,
         log_next_offset: logChunk.next_offset,
         log_total_bytes: logChunk.total_bytes,
@@ -628,6 +726,7 @@ export class JobManager {
           cwd: meta.cwd,
           profile: meta.profile,
           round: meta.round,
+          rounds_count: rounds.length,
           thread_id: meta.thread_id,
           duration_sec: lastRound?.duration_sec ?? 0,
           summary: lastRound?.summary ?? "",
@@ -635,11 +734,8 @@ export class JobManager {
           git_diff_stat: lastRound?.git_diff_stat ?? null,
           error_kind: lastRound?.error_kind ?? null,
           log_path: this.store.logPath(targetCwd, targetTaskId),
-          events: rounds.map((r) => ({
-            ts: r.ts,
-            kind: r.status === "completed" ? "message" : "system",
-            text: `Round ${r.round} (${r.type}) ${r.status} in ${r.duration_sec}s: ${r.summary.slice(0, 180)}`,
-          })),
+          events: lastRound?.events ?? [],
+          active_round: null,
           log_chunk: logChunk.chunk,
           log_next_offset: logChunk.next_offset,
           log_total_bytes: logChunk.total_bytes,
@@ -656,6 +752,7 @@ export class JobManager {
       cwd: null,
       profile: null,
       round: null,
+      rounds_count: 0,
       thread_id: null,
       duration_sec: 0,
       summary: "No Codex tasks yet.",
@@ -664,6 +761,7 @@ export class JobManager {
       error_kind: null,
       log_path: null,
       events: [],
+      active_round: null,
       log_chunk: "",
       log_next_offset: 0,
       log_total_bytes: 0,

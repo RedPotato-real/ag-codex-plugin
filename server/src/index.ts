@@ -144,7 +144,7 @@ server.registerTool(
   async (input) => {
     try {
       const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd") : undefined;
-      const dashboard = manager.getDashboard(safeCwd, 20);
+      const dashboard = manager.getDashboard(safeCwd, 50);
       const snapshot = manager.pollForApp({
         jobId: input.job_id,
         cwd: safeCwd,
@@ -187,7 +187,7 @@ server.registerTool(
     description: "App-only tool: fetch active running Codex jobs and recent tasks.",
     inputSchema: {
       cwd: z.string().optional(),
-      limit: z.number().min(1).max(30).optional(),
+      limit: z.number().min(1).max(50).optional(),
     },
     _meta: {
       ui: { visibility: ["app"] },
@@ -196,7 +196,7 @@ server.registerTool(
   async (input) => {
     try {
       const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd") : undefined;
-      const dashboard = manager.getDashboard(safeCwd, input.limit ?? 20);
+      const dashboard = manager.getDashboard(safeCwd, input.limit ?? 50);
       return {
         content: [{ type: "text" as const, text: JSON.stringify(dashboard) }],
         structuredContent: dashboard,
@@ -313,19 +313,97 @@ function buildSettingsPayload() {
     env_defaults: {
       default_model: config.defaultModel,
       default_reasoning_effort: config.defaultReasoningEffort,
+      execution_mode: config.executionMode,
       sync_wait_sec: config.syncWaitSec,
+      poll_interval_sec: config.pollIntervalSec,
+      idle_timeout_sec: config.idleTimeoutSec,
       hard_timeout_sec: config.hardTimeoutSec,
+      max_tasks_per_project: config.maxTasksPerProject,
       allowed_roots: config.allowedRoots,
     },
     effective: {
       default_model: effective.defaultModel,
       default_reasoning_effort: effective.defaultReasoningEffort,
+      execution_mode: effective.executionMode,
       sync_wait_sec: effective.syncWaitSec,
+      poll_interval_sec: effective.pollIntervalSec,
+      idle_timeout_sec: effective.idleTimeoutSec,
       hard_timeout_sec: effective.hardTimeoutSec,
+      max_tasks_per_project: effective.maxTasksPerProject,
       allowed_roots: effective.allowedRoots,
     },
   };
 }
+
+server.registerTool(
+  "app_delete_task",
+  {
+    title: "Delete Persisted Task",
+    description: "App-only tool: delete a finished task directory and remove it from task indexes.",
+    inputSchema: {
+      cwd: z.string(),
+      task_id: z.string(),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async (input) => {
+    try {
+      const cwd = validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd");
+      if (manager.isTaskRunning(cwd, input.task_id)) {
+        return jsonResult(
+          { error_kind: "task_running", message: "Cannot delete a running task. Cancel it first." },
+          true
+        );
+      }
+      const res = store.deleteTask(cwd, input.task_id);
+      if (!res.deleted) {
+        return jsonResult({ error_kind: "delete_rejected", message: res.reason ?? "Delete failed." }, true);
+      }
+      const dashboard = manager.getDashboard(undefined, 50);
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify({ deleted: true, ...dashboard }) }],
+        structuredContent: { deleted: true, ...dashboard } as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
+
+server.registerTool(
+  "app_clear_tasks",
+  {
+    title: "Clear Finished Tasks",
+    description: "App-only tool: batch delete finished tasks (failed/timed_out/cancelled/interrupted, completed, or all_finished).",
+    inputSchema: {
+      mode: z.enum(["failed", "completed", "all_finished"]),
+      cwd: z.string().optional(),
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  async (input) => {
+    try {
+      const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd") : undefined;
+      const summary = store.clearTasks({
+        mode: input.mode,
+        cwd: safeCwd,
+        isTaskRunning: (c, id) => manager.isTaskRunning(c, id),
+      });
+      const dashboard = manager.getDashboard(undefined, 50);
+      const payload = { ...summary, ...dashboard };
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+);
 
 server.registerTool(
   "codex_list_models",
@@ -368,8 +446,16 @@ server.registerTool(
     inputSchema: {
       default_model: z.string().default(""),
       default_reasoning_effort: z.string().regex(/^[a-zA-Z0-9_-]{0,32}$/).default(""),
+      execution_mode: z.enum(["", "handoff", "poll"]).default(""),
       sync_wait_sec: z.number().min(0).max(600).nullable().default(null),
-      hard_timeout_sec: z.number().min(30).max(3600).nullable().default(null),
+      poll_interval_sec: z.number().min(10).max(300).nullable().default(null),
+      idle_timeout_sec: z.number().min(0).max(1800).nullable().default(null),
+      hard_timeout_sec: z
+        .number()
+        .refine((v) => v === 0 || (v >= 30 && v <= 3600), "Must be 0 (disabled) or between 30 and 3600 seconds.")
+        .nullable()
+        .default(null),
+      max_tasks_per_project: z.number().min(5).max(100).nullable().default(null),
       allowed_roots: z.array(z.string()).default([]),
     },
     _meta: {
@@ -390,8 +476,12 @@ server.registerTool(
       store.saveSettings({
         default_model: input.default_model,
         default_reasoning_effort: input.default_reasoning_effort,
+        execution_mode: input.execution_mode,
         sync_wait_sec: input.sync_wait_sec,
+        poll_interval_sec: input.poll_interval_sec,
+        idle_timeout_sec: input.idle_timeout_sec,
         hard_timeout_sec: input.hard_timeout_sec,
+        max_tasks_per_project: input.max_tasks_per_project,
         allowed_roots: cleanedRoots,
       });
       const payload = buildSettingsPayload();
@@ -451,8 +541,11 @@ server.tool(
       settings_path: store.settingsPath(),
       default_model: eff.defaultModel || "(inherit config.toml)",
       default_reasoning_effort: eff.defaultReasoningEffort || "(inherit config.toml)",
+      execution_mode: eff.executionMode,
       allowed_roots: eff.allowedRoots,
       sync_wait_sec: eff.syncWaitSec,
+      poll_interval_sec: eff.pollIntervalSec,
+      idle_timeout_sec: eff.idleTimeoutSec,
       hard_timeout_sec: eff.hardTimeoutSec,
     });
   }
@@ -567,11 +660,16 @@ server.tool(
 
 server.tool(
   "codex_job_status",
-  "Poll status and recent events for a running or finished Codex job.",
+  "Long-poll status, incremental new_events, idle_sec, and changed_files_count for a running or finished Codex job. Omit wait_seconds to use the configured poll_interval_sec setting.",
   {
     job_id: z.string().describe("Job ID returned by codex_run or codex_resume."),
-    wait_seconds: z.number().min(0).max(300).default(30).describe("Long-poll wait duration in seconds."),
-    tail_lines: z.number().min(1).max(80).default(20).describe("Number of recent structured events to include."),
+    wait_seconds: z
+      .number()
+      .min(0)
+      .max(300)
+      .optional()
+      .describe("Optional long-poll wait duration in seconds; omit to use the configured poll_interval_sec (default 60s)."),
+    tail_lines: z.number().min(1).max(30).default(8).describe("Max incremental new events to return."),
   },
   async (input) => {
     try {
@@ -632,10 +730,13 @@ server.tool(
       if (!meta) {
         return jsonResult({ error_kind: "not_found", message: `Task not found: ${input.task_id}` }, true);
       }
+      const compactRounds = input.include_rounds
+        ? store.readRounds(cwd, input.task_id).map(({ events: _events, prompt_markdown: _p, ...rest }) => rest)
+        : undefined;
       return jsonResult({
         meta,
         spec_markdown: input.include_spec ? store.readSpec(cwd, input.task_id) : undefined,
-        rounds: input.include_rounds ? store.readRounds(cwd, input.task_id) : undefined,
+        rounds: compactRounds,
         log_path: store.logPath(cwd, input.task_id),
       });
     } catch (err) {

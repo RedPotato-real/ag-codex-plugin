@@ -8,138 +8,267 @@
 </head>
 <body>
   <div id="app" class="app-shell">
+    <!-- Minimalist Chat Header -->
     <header class="topbar">
       <div class="topbar-left">
-        <span id="status-pill" class="pill pill-idle"><span class="dot"></span><span id="status-text">Idle</span></span>
-        <h1 id="task-title" class="task-title">Codex Monitor</h1>
-        <span id="profile-badge" class="badge hidden"></span>
-        <span id="round-badge" class="badge hidden"></span>
+        <button id="btn-toggle-drawer" class="icon-btn" title="历史任务 (History)" aria-label="Toggle task history">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
+          </svg>
+          <span id="drawer-running-dot" class="corner-dot hidden"></span>
+        </button>
+        <div class="title-group">
+          <div class="title-row">
+            <span id="status-dot" class="status-dot idle"></span>
+            <h1 id="task-title" class="task-title">Codex Monitor</h1>
+          </div>
+          <div id="task-submeta" class="task-submeta mono">
+            <span id="cwd-text">暂无选中任务</span>
+          </div>
+        </div>
       </div>
+
       <div class="topbar-right">
-        <span id="timer-text" class="mono muted">0.0s</span>
-        <button id="btn-copy-thread" class="btn btn-secondary hidden" title="Copy thread_id">Copy Thread</button>
-        <button id="btn-cancel" class="btn btn-danger hidden">Cancel</button>
-        <button id="btn-refresh" class="btn btn-secondary" title="Refresh">Refresh</button>
+        <span id="meta-chip" class="meta-chip hidden"></span>
+        <span id="timer-text" class="timer-chip mono hidden">0.0s</span>
+        <button id="btn-copy-thread" class="icon-btn hidden" title="复制 Thread ID">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+            <path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
+          </svg>
+        </button>
+        <button id="btn-open-logs" class="icon-btn" title="查看原始日志 (Raw Log)">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="2.5" width="12" height="11" rx="2" />
+            <path d="M5 6.5l2 1.8-2 1.8M8.5 10h2.5" />
+          </svg>
+        </button>
+        <button id="btn-refresh" class="icon-btn" title="刷新 (Refresh)">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7" />
+            <path d="M13.5 2.5v2.8h-2.8" />
+          </svg>
+        </button>
+        <button id="btn-open-settings" class="icon-btn" title="插件设置 (Settings)">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="8" r="2.2" />
+            <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" />
+          </svg>
+        </button>
       </div>
     </header>
 
-    <div class="workspace-meta" id="workspace-meta">
-      <span id="cwd-text" class="mono muted">No active task selected</span>
-      <span id="error-badge" class="badge badge-danger hidden"></span>
-    </div>
+    <div class="workspace-body">
+      <!-- Backdrop for narrow overlay drawer -->
+      <div id="drawer-backdrop" class="backdrop hidden"></div>
 
-    <div class="main-grid">
-      <aside class="sidebar">
-        <div class="sidebar-section">
-          <div class="section-header">Running (<span id="running-count">0</span>)</div>
-          <div id="running-list" class="task-list"></div>
+      <!-- Collapsible Task History Sidebar / Drawer -->
+      <aside id="history-drawer" class="history-drawer">
+        <div class="drawer-header">
+          <span class="drawer-title">会话历史</span>
+          <button id="btn-close-drawer" class="icon-btn small" title="收起">✕</button>
         </div>
-        <div class="sidebar-section">
-          <div class="section-header">Recent Tasks</div>
-          <div id="recent-list" class="task-list"></div>
+
+        <div class="drawer-controls">
+          <select id="project-filter" class="select-sm" title="按项目筛选">
+            <option value="">全部项目</option>
+          </select>
+          <div class="cleanup-row">
+            <button id="btn-clear-failed" class="chip-btn" title="清理失败/超时/中断的任务">清失败</button>
+            <button id="btn-clear-completed" class="chip-btn" title="清理所有已完成的任务">清已完成</button>
+          </div>
+          <div id="drawer-confirm" class="inline-confirm hidden">
+            <span id="drawer-confirm-text" class="confirm-text"></span>
+            <div class="confirm-actions">
+              <button id="btn-confirm-cancel" class="btn-xs">取消</button>
+              <button id="btn-confirm-ok" class="btn-xs danger">确认删除</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="drawer-scroll">
+          <div id="running-section" class="drawer-group hidden">
+            <div class="group-label">运行中 (<span id="running-count">0</span>)</div>
+            <div id="running-list" class="task-list"></div>
+          </div>
+          <div class="drawer-group">
+            <div class="group-label">最近任务 (<span id="recent-count">0</span>)</div>
+            <div id="recent-list" class="task-list"></div>
+          </div>
         </div>
       </aside>
 
-      <main class="content">
-        <nav class="tabs" role="tablist">
-          <button class="tab active" data-tab="activity">Live Activity</button>
-          <button class="tab" data-tab="files">Changed Files <span id="files-count" class="count">0</span></button>
-          <button class="tab" data-tab="spec">Spec &amp; Rounds</button>
-          <button class="tab" data-tab="logs">Raw Log</button>
-          <button class="tab" data-tab="settings">Settings</button>
-        </nav>
+      <!-- Main Chat Thread Column -->
+      <main class="chat-column">
+        <div id="error-banner" class="error-banner hidden"></div>
 
-        <section id="panel-activity" class="panel active">
-          <div id="summary-box" class="summary-box hidden"></div>
-          <div id="events-list" class="events-list">
-            <div class="empty-state">Waiting for Codex tasks...</div>
+        <div id="chat-scroll" class="chat-scroll">
+          <div id="chat-thread" class="chat-thread">
+            <div class="empty-hero">
+              <div class="empty-title">Codex Monitor</div>
+              <div class="empty-desc">等待 Antigravity 派发任务，或点左上角 ☰ 查看历史对话。</div>
+            </div>
           </div>
-        </section>
+        </div>
 
-        <section id="panel-files" class="panel">
-          <pre id="diff-stat" class="code-block hidden"></pre>
-          <div id="files-list" class="files-list">
-            <div class="empty-state">No changed files recorded for this task.</div>
+        <!-- Bottom Composer / Running Bar -->
+        <footer id="composer-bar" class="composer-bar hidden">
+          <!-- Shown while task is actively running -->
+          <div id="running-bar" class="running-bar hidden">
+            <div class="running-info">
+              <span class="status-dot running"></span>
+              <span id="running-label">Codex 正在执行...</span>
+            </div>
+            <button id="btn-cancel" class="btn btn-danger">中止任务</button>
           </div>
-        </section>
 
-        <section id="panel-spec" class="panel">
-          <div class="sub-heading">Task Specification (spec.md)</div>
-          <pre id="spec-content" class="code-block">No specification loaded.</pre>
-          <div class="sub-heading">Execution Rounds</div>
-          <div id="rounds-list" class="rounds-list"></div>
-        </section>
-
-        <section id="panel-logs" class="panel">
-          <div class="log-toolbar">
-            <input id="log-filter" type="text" class="input" placeholder="Filter log lines..." />
-            <label class="checkbox-label">
-              <input id="log-autoscroll" type="checkbox" checked />
-              Auto-scroll
-            </label>
-            <button id="btn-copy-logpath" class="btn btn-secondary hidden">Copy Log Path</button>
+          <!-- Shown when task is finished & host supports sendMessage -->
+          <div id="reply-bar" class="reply-bar hidden">
+            <div class="quick-chips">
+              <button id="btn-ask-verify" class="chip-btn primary">✓ 让 Antigravity 验收</button>
+              <button id="btn-ask-rework" class="chip-btn">↻ 自动安排返工</button>
+            </div>
+            <div class="composer-input-row">
+              <textarea
+                id="composer-input"
+                class="composer-textarea"
+                rows="1"
+                placeholder="输入修改意见，发给 Antigravity 安排 Codex 下一轮..."
+              ></textarea>
+              <button id="btn-send-feedback" class="btn btn-primary">发送</button>
+            </div>
           </div>
-          <pre id="raw-log" class="log-viewer"></pre>
-        </section>
+        </footer>
+      </main>
+    </div>
 
-        <section id="panel-settings" class="panel">
+    <!-- Slide-over Overlay: Raw Log -->
+    <div id="logs-overlay" class="overlay hidden">
+      <div class="overlay-backdrop" data-close="logs"></div>
+      <section class="overlay-sheet">
+        <header class="overlay-header">
+          <div class="overlay-title-wrap">
+            <h2>原始日志 (Raw Log)</h2>
+            <span id="log-size-badge" class="meta-chip mono">0 B</span>
+          </div>
+          <div class="overlay-header-actions">
+            <button id="btn-copy-logpath" class="btn-xs hidden">复制路径</button>
+            <button class="icon-btn small" data-close="logs" title="关闭">✕</button>
+          </div>
+        </header>
+        <div class="log-toolbar">
+          <input id="log-filter" type="text" class="input" placeholder="过滤日志关键词..." />
+          <label class="checkbox-label">
+            <input id="log-autoscroll" type="checkbox" checked />
+            自动滚底
+          </label>
+        </div>
+        <pre id="raw-log" class="log-viewer"></pre>
+      </section>
+    </div>
+
+    <!-- Slide-over Overlay: Independent Settings -->
+    <div id="settings-overlay" class="overlay hidden">
+      <div class="overlay-backdrop" data-close="settings"></div>
+      <section class="overlay-sheet">
+        <header class="overlay-header">
+          <h2>插件设置 (Settings)</h2>
+          <button class="icon-btn small" data-close="settings" title="关闭">✕</button>
+        </header>
+        <div class="overlay-body">
           <form id="settings-form" class="settings-form">
             <div class="form-hint">
-              Changes save to <span id="settings-path" class="mono">settings.json</span> and take effect immediately without restarting MCP.
-              Priority: per-call argument &gt; Settings &gt; env vars &gt; Codex config.toml.
+              配置保存在 <span id="settings-path" class="mono">settings.json</span>，保存后<strong>免重启立即生效</strong>。<br />
+              生效优先级：单次对话指定 &gt; 此处设置 &gt; 环境变量 &gt; Codex 本机 config.toml。
             </div>
 
             <div class="form-row">
               <div class="label-row">
-                <label class="form-label" for="set-model-select">Default Codex Model</label>
-                <button type="button" id="btn-refresh-models" class="btn-link">Refresh models</button>
+                <label class="form-label" for="set-model-select">默认 Codex 模型</label>
+                <button type="button" id="btn-refresh-models" class="btn-link">刷新模型列表</button>
               </div>
               <select id="set-model-select" class="input">
-                <option value="">Inherit (Codex config.toml)</option>
-                <option value="__custom__">Custom model...</option>
+                <option value="">继承本机 config.toml</option>
+                <option value="__custom__">自定义模型...</option>
               </select>
-              <input id="set-model-custom" type="text" class="input hidden" placeholder="Enter custom model slug" />
+              <input id="set-model-custom" type="text" class="input hidden" placeholder="输入自定义模型 slug" />
               <div id="model-source-hint" class="field-hint"></div>
             </div>
 
             <div class="form-row">
-              <label class="form-label" for="set-effort">Default Reasoning Effort</label>
+              <label class="form-label" for="set-effort">默认推理强度 (Reasoning Effort)</label>
               <select id="set-effort" class="input">
-                <option value="">Inherit (config.toml)</option>
+                <option value="">继承默认</option>
               </select>
+            </div>
+
+            <div class="form-row">
+              <label class="form-label" for="set-exec-mode">后台运行协作模式 (Execution Mode)</label>
+              <select id="set-exec-mode" class="input">
+                <option value="">继承默认</option>
+                <option value="handoff">侧边栏托管 / 免轮询（最省 AGY 额度，推荐）</option>
+                <option value="poll">AGY 定时自动巡检 + 中途止损</option>
+              </select>
+              <div class="field-hint">托管模式下 AGY 派发后打开侧边栏即结束回合（0 轮询额度消耗）；你在面板盯盘完成后点「让 Antigravity 验收」即可。</div>
             </div>
 
             <div class="form-grid-2">
               <div class="form-row">
-                <label class="form-label" for="set-sync-wait">Sync Wait Timeout (sec, 0–600)</label>
-                <input id="set-sync-wait" type="number" min="0" max="600" class="input" placeholder="Default: 30" />
+                <label class="form-label" for="set-sync-wait">首次同步转后台 (秒)</label>
+                <input id="set-sync-wait" type="number" min="0" max="600" class="input" placeholder="30" />
               </div>
               <div class="form-row">
-                <label class="form-label" for="set-hard-timeout">Hard Timeout (sec, 30–3600)</label>
-                <input id="set-hard-timeout" type="number" min="30" max="3600" class="input" placeholder="Default: 600" />
+                <label class="form-label" for="set-poll-interval">AGY 巡检轮询周期 (秒, 10–300)</label>
+                <input id="set-poll-interval" type="number" min="10" max="300" class="input" placeholder="60" />
+              </div>
+              <div class="form-row">
+                <label class="form-label" for="set-idle-timeout">无输出静默超时 (秒, 0=关闭)</label>
+                <input id="set-idle-timeout" type="number" min="0" max="1800" class="input" placeholder="300" />
+              </div>
+              <div class="form-row">
+                <label class="form-label" for="set-hard-timeout">单轮总时长兜底 (秒, 0=不限)</label>
+                <input id="set-hard-timeout" type="number" min="0" max="3600" class="input" placeholder="1800" />
               </div>
             </div>
 
             <div class="form-row">
-              <label class="form-label" for="set-allowed-roots">Allowed Workspace Roots (one absolute path per line; blank = blacklist only)</label>
-              <textarea id="set-allowed-roots" rows="3" class="input mono" placeholder="e.g.&#10;D:\projects&#10;E:\learning project"></textarea>
+              <label class="form-label" for="set-max-tasks">每项目历史保留上限 (5–100)</label>
+              <input id="set-max-tasks" type="number" min="5" max="100" class="input" placeholder="30" />
+            </div>
+
+            <div class="form-row">
+              <label class="form-label" for="set-allowed-roots">允许的工作区白名单（每行一个绝对路径，留空仅启系统黑名单）</label>
+              <textarea id="set-allowed-roots" rows="3" class="input mono" placeholder="例如：&#10;D:\projects&#10;E:\learning project"></textarea>
             </div>
 
             <div class="form-actions">
               <span id="settings-feedback" class="settings-feedback"></span>
               <div class="form-buttons">
-                <button type="button" id="btn-reset-settings" class="btn btn-secondary">Reset to Defaults</button>
-                <button type="submit" id="btn-save-settings" class="btn btn-primary">Save Settings</button>
+                <button type="button" id="btn-reset-settings" class="btn">恢复默认</button>
+                <button type="submit" id="btn-save-settings" class="btn btn-primary">保存设置</button>
               </div>
             </div>
           </form>
-        </section>
 
-        <footer id="action-bar" class="action-bar hidden">
-          <button id="btn-ask-verify" class="btn btn-primary">Ask Antigravity to Verify</button>
-          <button id="btn-ask-rework" class="btn btn-secondary">Ask Antigravity to Rework</button>
-        </footer>
-      </main>
+          <hr class="divider" />
+
+          <div class="storage-section">
+            <div class="storage-title">历史任务清理</div>
+            <div class="field-hint">超过每项目保留上限时会自动清理最旧已完成任务；也可以在这里手动批量清理（运行中的任务受保护不会被删除）。</div>
+            <div class="storage-actions">
+              <button type="button" id="btn-settings-clear-failed" class="btn">清理失败 / 超时任务</button>
+              <button type="button" id="btn-settings-clear-all" class="btn btn-danger">清空全部非运行任务</button>
+            </div>
+            <div id="settings-confirm" class="inline-confirm hidden">
+              <span id="settings-confirm-text" class="confirm-text"></span>
+              <div class="confirm-actions">
+                <button type="button" id="btn-sconfirm-cancel" class="btn-xs">取消</button>
+                <button type="button" id="btn-sconfirm-ok" class="btn-xs danger">确认清理</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
   </div>
   <script>/*__INLINE_JS__*/</script>

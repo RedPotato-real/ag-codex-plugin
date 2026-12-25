@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 
 export type PermissionProfile = "inspect" | "edit" | "extended";
 export type ReasoningEffort = string;
+export type ExecutionMode = "handoff" | "poll";
 
 export interface DiscoveredModel {
   slug: string;
@@ -23,7 +24,10 @@ export interface ModelCatalogResult {
 export interface RuntimeConfig {
   stateDir: string;
   allowedRoots: string[];
+  executionMode: ExecutionMode;
   syncWaitSec: number;
+  pollIntervalSec: number;
+  idleTimeoutSec: number;
   hardTimeoutSec: number;
   codexBinHint: string;
   maxTasksPerProject: number;
@@ -34,8 +38,12 @@ export interface RuntimeConfig {
 export interface UserSettings {
   default_model: string;
   default_reasoning_effort: ReasoningEffort | "";
+  execution_mode: ExecutionMode | "";
   sync_wait_sec: number | null;
+  poll_interval_sec: number | null;
+  idle_timeout_sec: number | null;
   hard_timeout_sec: number | null;
+  max_tasks_per_project: number | null;
   allowed_roots: string[];
 }
 
@@ -62,14 +70,22 @@ export function loadConfig(): RuntimeConfig {
         .map((p) => normalizeForCompare(safeRealpath(p)))
     : [];
 
+  const execModeRaw = (process.env.CODEX_DELEGATE_EXECUTION_MODE ?? "handoff").trim().toLowerCase();
+  const executionMode: ExecutionMode = execModeRaw === "poll" ? "poll" : "handoff";
   const syncWaitRaw = Number(process.env.CODEX_DELEGATE_SYNC_WAIT_SEC ?? "30");
-  const hardTimeoutRaw = Number(process.env.CODEX_DELEGATE_HARD_TIMEOUT_SEC ?? "600");
+  const pollIntervalRaw = Number(process.env.CODEX_DELEGATE_POLL_INTERVAL_SEC ?? "60");
+  const idleTimeoutRaw = Number(process.env.CODEX_DELEGATE_IDLE_TIMEOUT_SEC ?? "300");
+  const hardTimeoutRaw = Number(process.env.CODEX_DELEGATE_HARD_TIMEOUT_SEC ?? "1800");
 
   return {
     stateDir,
     allowedRoots,
+    executionMode,
     syncWaitSec: Number.isFinite(syncWaitRaw) && syncWaitRaw >= 0 ? syncWaitRaw : 30,
-    hardTimeoutSec: Number.isFinite(hardTimeoutRaw) && hardTimeoutRaw >= 30 ? hardTimeoutRaw : 600,
+    pollIntervalSec: Number.isFinite(pollIntervalRaw) && pollIntervalRaw >= 10 ? Math.min(300, pollIntervalRaw) : 60,
+    idleTimeoutSec: Number.isFinite(idleTimeoutRaw) && idleTimeoutRaw >= 0 ? idleTimeoutRaw : 300,
+    hardTimeoutSec:
+      Number.isFinite(hardTimeoutRaw) && (hardTimeoutRaw === 0 || hardTimeoutRaw >= 30) ? hardTimeoutRaw : 1800,
     codexBinHint: (process.env.CODEX_DELEGATE_CODEX_BIN ?? "codex").trim() || "codex",
     maxTasksPerProject: 30,
     defaultModel: (process.env.CODEX_DELEGATE_DEFAULT_MODEL ?? "").trim(),
@@ -150,6 +166,11 @@ export function discoverCodexModels(): ModelCatalogResult {
   }
 }
 
+export function parseExecutionMode(raw: unknown): ExecutionMode | "" {
+  if (raw === "handoff" || raw === "poll") return raw;
+  return "";
+}
+
 export function resolveEffectiveConfig(base: RuntimeConfig, settings: UserSettings): RuntimeConfig {
   const customRoots = settings.allowed_roots
     .map((p) => p.trim())
@@ -159,14 +180,33 @@ export function resolveEffectiveConfig(base: RuntimeConfig, settings: UserSettin
   return {
     ...base,
     allowedRoots: customRoots.length > 0 ? customRoots : base.allowedRoots,
+    executionMode: settings.execution_mode || base.executionMode,
     syncWaitSec:
       settings.sync_wait_sec !== null && Number.isFinite(settings.sync_wait_sec) && settings.sync_wait_sec >= 0
         ? settings.sync_wait_sec
         : base.syncWaitSec,
+    pollIntervalSec:
+      settings.poll_interval_sec !== null &&
+      Number.isFinite(settings.poll_interval_sec) &&
+      settings.poll_interval_sec >= 10
+        ? Math.min(300, Math.round(settings.poll_interval_sec))
+        : base.pollIntervalSec,
+    idleTimeoutSec:
+      settings.idle_timeout_sec !== null && Number.isFinite(settings.idle_timeout_sec) && settings.idle_timeout_sec >= 0
+        ? settings.idle_timeout_sec
+        : base.idleTimeoutSec,
     hardTimeoutSec:
-      settings.hard_timeout_sec !== null && Number.isFinite(settings.hard_timeout_sec) && settings.hard_timeout_sec >= 30
+      settings.hard_timeout_sec !== null &&
+      Number.isFinite(settings.hard_timeout_sec) &&
+      (settings.hard_timeout_sec === 0 || settings.hard_timeout_sec >= 30)
         ? settings.hard_timeout_sec
         : base.hardTimeoutSec,
+    maxTasksPerProject:
+      settings.max_tasks_per_project !== null &&
+      Number.isFinite(settings.max_tasks_per_project) &&
+      settings.max_tasks_per_project >= 5
+        ? Math.min(100, Math.round(settings.max_tasks_per_project))
+        : base.maxTasksPerProject,
     defaultModel: settings.default_model.trim() || base.defaultModel,
     defaultReasoningEffort: settings.default_reasoning_effort || base.defaultReasoningEffort,
   };

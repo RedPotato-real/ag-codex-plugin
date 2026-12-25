@@ -11,9 +11,9 @@ description: >-
 
 Follow this 6-step loop whenever the user wants Codex to implement or update code.
 
-## Step 1: Scout Context
-1. Inspect the repository structure, relevant source files, test configuration, and `AGENTS.md` (if present).
-2. If the user asks to continue a prior task, call `codex_list_tasks(cwd)` and `codex_get_task(cwd, task_id)` to restore `spec.md`, `rounds`, and `thread_id`.
+## Step 1: Scout Context (Token-Efficient)
+1. Inspect only the minimal context needed to write a sharp plan: directory tree, `AGENTS.md` (if present), test config, and key interface files. Let Codex read full implementation details inside its own session to avoid duplicating large context in Antigravity.
+2. If the user asks to continue a prior task, call `codex_list_tasks(cwd)` and `codex_get_task(cwd, task_id)` to restore `spec.md`, compact round summaries, and `thread_id`.
 3. If `codex` availability is uncertain, call `codex_check_env()`.
 
 ## Step 2: Draft the Task Specification
@@ -37,13 +37,21 @@ Use [spec-template.md](./references/spec-template.md) to write a concrete, unamb
    - `spec_markdown` / `feedback_markdown`: the full structured markdown.
    - `profile`: `"edit"` (or approved `"extended"`).
    - For typical multi-step coding tasks, pass `wait_seconds: 0` (or rely on the 30s default) and **immediately call `codex_open_monitor(cwd, task_id, job_id)`** whenever a task starts in the background or returns `status: "running"`, so the user can watch live Codex activity in the side pane.
-3. If the tool returns `status: "running"`, poll with `codex_job_status(job_id, wait_seconds: 30)` until a terminal status is returned, briefly reporting progress if multiple polls occur. If a job hangs or drifts badly, call `codex_cancel_job(job_id)`.
+3. Handle background runs (`status: "running"`) according to the returned `next_action`:
+   - Always call `codex_open_monitor({ cwd, task_id, job_id })` once so the user can watch live progress in the zero-quota side pane.
+   - **If `next_action === "handoff_to_monitor"` (default quota-saving mode)**: Do **NOT** loop on `codex_job_status`. Briefly tell the user the task is running live in Codex Monitor and end your turn; wait for the user to click **"Ask Antigravity to Verify"** in the monitor panel or message you to continue.
+   - **If `next_action === "poll_again"` (auto-inspect mode)**: Poll with `codex_job_status({ job_id })` (omitting `wait_seconds` so the user's `poll_interval_sec` setting applies). On each poll, inspect incremental `new_events`, `idle_sec`, and `sensitive_files_touched`:
+     1. **Stuck loop**: Codex repeating the same failing command/error 3+ times without progress.
+     2. **Blocked environment**: Repeated offline package-install failures or sandbox permission denials.
+     3. **Scope drift**: Unexpected edits in `sensitive_files_touched` (`.env`, lockfiles, CI configs).
+     4. **Hung process**: Large `idle_sec` right after launching a long-lived/watch command.
+     If clearly stuck or out-of-scope, call `codex_cancel_job(job_id)` immediately to stop waste.
 
-## Step 5: Independent Verification
-Do **not** trust Codex's summary blindly:
-1. Run `git diff --stat` and inspect the key diffs.
-2. Flag any unexpected edits to `.env`, lockfiles, CI configs, or files outside the spec.
-3. Run the verification commands specified in Step 2 yourself.
+## Step 5: Independent Verification (Token-Efficient)
+Do **not** trust Codex's summary blindly, and do **not** dump massive full-repo diffs into context:
+1. Run `git diff --stat` and check changed filenames first; flag unexpected edits to `.env`, lockfiles, CI configs, or files outside the spec.
+2. Run the verification commands specified in Step 2 yourself.
+3. Inspect targeted file diffs only for high-risk files, unexpected edits, or failing tests.
 
 ## Step 6: Rework Loop or Report
 - **If verification fails or requirements are missed**:

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   normalizeForCompare,
+  parseExecutionMode,
   parseReasoningEffort,
   type PermissionProfile,
   type RuntimeConfig,
@@ -32,6 +33,12 @@ export interface TaskMeta {
   updated_at: string;
 }
 
+export interface PersistedEvent {
+  ts: string;
+  kind: string;
+  text: string;
+}
+
 export interface RoundRecord {
   round: number;
   job_id: string;
@@ -40,13 +47,17 @@ export interface RoundRecord {
   thread_id: string | null;
   status: TaskStatus;
   exit_code: number | null;
+  prompt_markdown?: string;
   summary: string;
+  events?: PersistedEvent[];
   changed_files: string[];
   git_diff_stat: string | null;
   error_kind: string | null;
   duration_sec: number;
   ts: string;
 }
+
+export type ClearTasksMode = "failed" | "completed" | "all_finished";
 
 export interface ProjectTaskIndexEntry {
   task_id: string;
@@ -129,8 +140,12 @@ export class StateStore {
     const empty: UserSettings = {
       default_model: "",
       default_reasoning_effort: "",
+      execution_mode: "",
       sync_wait_sec: null,
+      poll_interval_sec: null,
+      idle_timeout_sec: null,
       hard_timeout_sec: null,
+      max_tasks_per_project: null,
       allowed_roots: [],
     };
     const file = this.settingsPath();
@@ -140,13 +155,32 @@ export class StateStore {
       return {
         default_model: typeof raw.default_model === "string" ? raw.default_model.trim() : "",
         default_reasoning_effort: parseReasoningEffort(raw.default_reasoning_effort),
+        execution_mode: parseExecutionMode(raw.execution_mode),
         sync_wait_sec:
           typeof raw.sync_wait_sec === "number" && Number.isFinite(raw.sync_wait_sec) && raw.sync_wait_sec >= 0
             ? Math.min(600, Math.round(raw.sync_wait_sec))
             : null,
+        poll_interval_sec:
+          typeof raw.poll_interval_sec === "number" &&
+          Number.isFinite(raw.poll_interval_sec) &&
+          raw.poll_interval_sec >= 10
+            ? Math.min(300, Math.round(raw.poll_interval_sec))
+            : null,
+        idle_timeout_sec:
+          typeof raw.idle_timeout_sec === "number" && Number.isFinite(raw.idle_timeout_sec) && raw.idle_timeout_sec >= 0
+            ? Math.min(1800, Math.round(raw.idle_timeout_sec))
+            : null,
         hard_timeout_sec:
-          typeof raw.hard_timeout_sec === "number" && Number.isFinite(raw.hard_timeout_sec) && raw.hard_timeout_sec >= 30
+          typeof raw.hard_timeout_sec === "number" &&
+          Number.isFinite(raw.hard_timeout_sec) &&
+          (raw.hard_timeout_sec === 0 || raw.hard_timeout_sec >= 30)
             ? Math.min(3600, Math.round(raw.hard_timeout_sec))
+            : null,
+        max_tasks_per_project:
+          typeof raw.max_tasks_per_project === "number" &&
+          Number.isFinite(raw.max_tasks_per_project) &&
+          raw.max_tasks_per_project >= 5
+            ? Math.min(100, Math.round(raw.max_tasks_per_project))
             : null,
         allowed_roots: Array.isArray(raw.allowed_roots)
           ? raw.allowed_roots.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean)
@@ -161,13 +195,32 @@ export class StateStore {
     const normalized: UserSettings = {
       default_model: next.default_model.trim(),
       default_reasoning_effort: parseReasoningEffort(next.default_reasoning_effort),
+      execution_mode: parseExecutionMode(next.execution_mode),
       sync_wait_sec:
         next.sync_wait_sec !== null && Number.isFinite(next.sync_wait_sec) && next.sync_wait_sec >= 0
           ? Math.min(600, Math.round(next.sync_wait_sec))
           : null,
+      poll_interval_sec:
+        next.poll_interval_sec !== null &&
+        Number.isFinite(next.poll_interval_sec) &&
+        next.poll_interval_sec >= 10
+          ? Math.min(300, Math.round(next.poll_interval_sec))
+          : null,
+      idle_timeout_sec:
+        next.idle_timeout_sec !== null && Number.isFinite(next.idle_timeout_sec) && next.idle_timeout_sec >= 0
+          ? Math.min(1800, Math.round(next.idle_timeout_sec))
+          : null,
       hard_timeout_sec:
-        next.hard_timeout_sec !== null && Number.isFinite(next.hard_timeout_sec) && next.hard_timeout_sec >= 30
+        next.hard_timeout_sec !== null &&
+        Number.isFinite(next.hard_timeout_sec) &&
+        (next.hard_timeout_sec === 0 || next.hard_timeout_sec >= 30)
           ? Math.min(3600, Math.round(next.hard_timeout_sec))
+          : null,
+      max_tasks_per_project:
+        next.max_tasks_per_project !== null &&
+        Number.isFinite(next.max_tasks_per_project) &&
+        next.max_tasks_per_project >= 5
+          ? Math.min(100, Math.round(next.max_tasks_per_project))
           : null,
       allowed_roots: next.allowed_roots.map((x) => x.trim()).filter(Boolean),
     };
@@ -233,7 +286,8 @@ export class StateStore {
     fs.writeFileSync(this.specPath(params.cwd, id), params.specMarkdown, "utf8");
     this.saveMeta(meta);
     this.upsertIndex(meta);
-    this.pruneOldTasks(params.cwd);
+    const maxKeep = this.readSettings().max_tasks_per_project ?? this.config.maxTasksPerProject;
+    this.pruneOldTasks(params.cwd, maxKeep);
     return meta;
   }
 
@@ -266,7 +320,7 @@ export class StateStore {
   readRounds(cwd: string, taskId: string): RoundRecord[] {
     const file = this.roundsPath(cwd, taskId);
     if (!fs.existsSync(file)) return [];
-    return fs
+    const rounds = fs
       .readFileSync(file, "utf8")
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -278,6 +332,126 @@ export class StateStore {
           return [];
         }
       });
+    // Backfill round 1 prompt_markdown from spec.md for legacy tasks.
+    if (rounds.length > 0 && rounds[0].round === 1 && !rounds[0].prompt_markdown) {
+      const spec = this.readSpec(cwd, taskId);
+      if (spec) rounds[0].prompt_markdown = spec;
+    }
+    return rounds;
+  }
+
+  deleteTask(cwd: string, taskId: string): { deleted: boolean; reason?: string } {
+    const meta = this.readMeta(cwd, taskId);
+    if (meta && meta.status === "running") {
+      return { deleted: false, reason: "Cannot delete a running task. Cancel it first." };
+    }
+    const dir = this.taskDir(cwd, taskId);
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    const idx = this.readIndex(cwd);
+    const before = idx.tasks.length;
+    idx.tasks = idx.tasks.filter((t) => t.task_id !== taskId);
+    if (idx.tasks.length !== before) {
+      const file = this.indexPath(cwd);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(idx, null, 2), "utf8");
+    }
+    this.removeFromGlobalRecent(cwd, taskId);
+    return { deleted: true };
+  }
+
+  clearTasks(params: {
+    mode: ClearTasksMode;
+    cwd?: string;
+    isTaskRunning?: (cwd: string, taskId: string) => boolean;
+  }): { deleted_count: number; skipped_running: number } {
+    const matchesMode = (status: TaskStatus): boolean => {
+      if (status === "running") return false;
+      if (params.mode === "failed") {
+        return status === "failed" || status === "timed_out" || status === "cancelled" || status === "interrupted";
+      }
+      if (params.mode === "completed") {
+        return status === "completed";
+      }
+      return true;
+    };
+
+    let deletedCount = 0;
+    let skippedRunning = 0;
+    const removedKeys = new Set<string>();
+
+    const cleanProjectIndexFile = (indexFile: string, tasksRoot: string) => {
+      if (!fs.existsSync(indexFile)) return;
+      let idx: ProjectIndexFile;
+      try {
+        idx = JSON.parse(fs.readFileSync(indexFile, "utf8")) as ProjectIndexFile;
+      } catch {
+        return;
+      }
+      const keep: ProjectTaskIndexEntry[] = [];
+      for (const entry of idx.tasks ?? []) {
+        const runningNow =
+          entry.status === "running" || Boolean(params.isTaskRunning?.(idx.cwd, entry.task_id));
+        if (runningNow) {
+          skippedRunning += 1;
+          keep.push(entry);
+          continue;
+        }
+        if (matchesMode(entry.status)) {
+          const dir = path.join(tasksRoot, entry.task_id);
+          if (fs.existsSync(dir)) {
+            fs.rmSync(dir, { recursive: true, force: true });
+          }
+          removedKeys.add(`${normalizeForCompare(idx.cwd)}::${entry.task_id}`);
+          deletedCount += 1;
+        } else {
+          keep.push(entry);
+        }
+      }
+      idx.tasks = keep;
+      fs.writeFileSync(indexFile, JSON.stringify(idx, null, 2), "utf8");
+    };
+
+    if (params.cwd) {
+      cleanProjectIndexFile(this.indexPath(params.cwd), this.tasksDir(params.cwd));
+    } else if (fs.existsSync(this.config.stateDir)) {
+      const dirs = fs.readdirSync(this.config.stateDir, { withFileTypes: true });
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue;
+        const projDir = path.join(this.config.stateDir, d.name);
+        cleanProjectIndexFile(path.join(projDir, "index.json"), path.join(projDir, "tasks"));
+      }
+    }
+
+    const recent = this.listRecentTasks(50);
+    const nextRecent = recent.filter((item) => {
+      const key = `${normalizeForCompare(item.cwd)}::${item.task_id}`;
+      if (removedKeys.has(key)) return false;
+      if (!params.cwd || normalizeForCompare(item.cwd) === normalizeForCompare(params.cwd)) {
+        const runningNow =
+          item.status === "running" || Boolean(params.isTaskRunning?.(item.cwd, item.task_id));
+        if (!runningNow && matchesMode(item.status)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    const recentFile = this.globalRecentPath();
+    fs.mkdirSync(path.dirname(recentFile), { recursive: true });
+    fs.writeFileSync(recentFile, JSON.stringify(nextRecent.slice(0, 50), null, 2), "utf8");
+
+    return { deleted_count: deletedCount, skipped_running: skippedRunning };
+  }
+
+  private removeFromGlobalRecent(cwd: string, taskId: string): void {
+    const existing = this.listRecentTasks(50);
+    const filtered = existing.filter(
+      (item) => !(item.task_id === taskId && normalizeForCompare(item.cwd) === normalizeForCompare(cwd))
+    );
+    const file = this.globalRecentPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(filtered.slice(0, 50), null, 2), "utf8");
   }
 
   listTasks(cwd: string, limit = 10): ProjectTaskIndexEntry[] {
@@ -437,17 +611,18 @@ export class StateStore {
     );
     filtered.unshift(entry);
     filtered.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-    const trimmed = filtered.slice(0, 30);
+    const trimmed = filtered.slice(0, 50);
     const file = this.globalRecentPath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(trimmed, null, 2), "utf8");
   }
 
-  private pruneOldTasks(cwd: string): void {
+  private pruneOldTasks(cwd: string, maxKeep?: number): void {
+    const limit = maxKeep ?? this.config.maxTasksPerProject;
     const idx = this.readIndex(cwd);
-    if (idx.tasks.length <= this.config.maxTasksPerProject) return;
-    const keep = idx.tasks.slice(0, this.config.maxTasksPerProject);
-    const remove = idx.tasks.slice(this.config.maxTasksPerProject);
+    if (idx.tasks.length <= limit) return;
+    const keep = idx.tasks.slice(0, limit);
+    const remove = idx.tasks.slice(limit);
     for (const item of remove) {
       if (item.status === "running") {
         keep.push(item);
@@ -455,6 +630,7 @@ export class StateStore {
       }
       const dir = this.taskDir(cwd, item.task_id);
       fs.rmSync(dir, { recursive: true, force: true });
+      this.removeFromGlobalRecent(cwd, item.task_id);
     }
     idx.tasks = keep;
     fs.writeFileSync(this.indexPath(cwd), JSON.stringify(idx, null, 2), "utf8");
