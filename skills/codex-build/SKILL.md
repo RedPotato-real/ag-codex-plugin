@@ -25,7 +25,7 @@ Use [spec-template.md](./references/spec-template.md) to write a concrete, unamb
 - Identify any new dependencies needed; **plan to install them in Antigravity before calling Codex**, because Codex runs offline.
 
 ## Step 3: Confirmation Gate
-- **Default for `edit` profile**: Present the concise plan summary and selected permission profile (`edit`), then wait for the user to confirm before calling `codex_run`.
+- **Default for `edit` profile**: Present a **concise** plan summary (5–8 short bullets covering goal, out-of-scope, target files, verification commands, and permission profile `edit`) and wait for the user to confirm before calling `codex_run`. Do **not** paste the entire multi-page spec verbatim in chat before Step 4, so the full spec is only stored once in `codex_run`'s `spec_markdown`.
 - Skip waiting only if the user explicitly requested direct execution (e.g., "直接做 / 无需确认") **and** the profile is `edit`.
 - **Mandatory for `extended` profile** (`add_dirs` or `skip_git_repo_check: true`): Always explain the exact extra directory or non-Git reason and obtain explicit user approval before calling the tool.
 
@@ -36,10 +36,10 @@ Use [spec-template.md](./references/spec-template.md) to write a concrete, unamb
    - `title`: short readable slug (for `codex_run`).
    - `spec_markdown` / `feedback_markdown`: the full structured markdown.
    - `profile`: `"edit"` (or approved `"extended"`).
-   - For typical multi-step coding tasks, pass `wait_seconds: 0` (or rely on the 30s default) and **immediately call `codex_open_monitor(cwd, task_id, job_id)`** whenever a task starts in the background or returns `status: "running"`, so the user can watch live Codex activity in the side pane.
+   - **Omit `wait_seconds`** (do **NOT** pass `wait_seconds: 0` unless the user explicitly asks to background immediately) so the configured `sync_wait_sec` (default 30s, or user setting in Monitor Settings) applies. Short tasks finish synchronously in one turn; only longer tasks transition to background `status: "running"`.
 3. Handle background runs (`status: "running"`) according to the returned `next_action`:
    - Always call `codex_open_monitor({ cwd, task_id, job_id })` once so the user can watch live progress in the zero-quota side pane.
-   - **If `next_action === "handoff_to_monitor"` (default quota-saving mode)**: Do **NOT** loop on `codex_job_status`. Briefly tell the user the task is running live in Codex Monitor and end your turn; wait for the user to click **"Ask Antigravity to Verify"** in the monitor panel or message you to continue.
+   - **If `next_action === "handoff_to_monitor"` (default quota-saving mode)**: Do **NOT** loop on `codex_job_status`. Briefly tell the user the task is running live in Codex Monitor and end your turn; wait for the user to trigger verification from the monitor panel (**"让 Antigravity 验收"** in the current chat, or **"新会话验收"** in a fresh chat after long runs to avoid cold KV-cache re-prefill).
    - **If `next_action === "poll_again"` (auto-inspect mode)**: Poll with `codex_job_status({ job_id })` (omitting `wait_seconds` so the user's `poll_interval_sec` setting applies). On each poll, inspect incremental `new_events`, `idle_sec`, and `sensitive_files_touched`:
      1. **Stuck loop**: Codex repeating the same failing command/error 3+ times without progress.
      2. **Blocked environment**: Repeated offline package-install failures or sandbox permission denials.

@@ -125,7 +125,9 @@
           <!-- Shown when task is finished & host supports sendMessage -->
           <div id="reply-bar" class="reply-bar hidden">
             <div class="quick-chips">
-              <button id="btn-ask-verify" class="chip-btn primary">✓ 让 Antigravity 验收</button>
+              <button id="btn-ask-verify" class="chip-btn primary" title="在当前对话中让 Antigravity 验收">✓ 让 Antigravity 验收</button>
+              <button id="btn-verify-new-chat" class="chip-btn" title="开启干净的新对话并调用 codex_get_task 验收，避免跨分钟等待后重算旧历史 KV 缓存">↗ 新会话验收</button>
+              <button id="btn-copy-verify" class="chip-btn" title="复制极简验收指令，手动粘贴到新对话中触发 codex_get_task 验收">复制验收指令</button>
               <button id="btn-ask-rework" class="chip-btn">↻ 自动安排返工</button>
             </div>
             <div class="composer-input-row">
@@ -137,6 +139,12 @@
               ></textarea>
               <button id="btn-send-feedback" class="btn btn-primary">发送</button>
             </div>
+          </div>
+
+          <!-- Shown when task is finished in global view (no sendMessage capability) -->
+          <div id="global-actions-bar" class="global-actions-bar hidden">
+            <span class="field-hint">当前为全局视图，可复制极简指令到新对话验收：</span>
+            <button id="btn-copy-verify-global" class="chip-btn primary">复制新会话验收指令</button>
           </div>
         </footer>
       </main>
@@ -172,73 +180,148 @@
       <div class="overlay-backdrop" data-close="settings"></div>
       <section class="overlay-sheet">
         <header class="overlay-header">
-          <h2>插件设置 (Settings)</h2>
+          <div class="overlay-title-wrap">
+            <h2>插件设置</h2>
+            <button
+              type="button"
+              id="tip-settings-info"
+              class="help-tip"
+              aria-label="配置说明"
+              data-tooltip="保存后立即生效，无需重启。&#10;生效优先级：单次对话指定 &gt; 插件设置 &gt; 环境变量 &gt; Codex 本地配置 (config.toml)。"
+            >?</button>
+          </div>
           <button class="icon-btn small" data-close="settings" title="关闭">✕</button>
         </header>
         <div class="overlay-body">
           <form id="settings-form" class="settings-form">
-            <div class="form-hint">
-              配置保存在 <span id="settings-path" class="mono">settings.json</span>，保存后<strong>免重启立即生效</strong>。<br />
-              生效优先级：单次对话指定 &gt; 此处设置 &gt; 环境变量 &gt; Codex 本机 config.toml。
-            </div>
-
             <div class="form-row">
               <div class="label-row">
-                <label class="form-label" for="set-model-select">默认 Codex 模型</label>
-                <button type="button" id="btn-refresh-models" class="btn-link">刷新模型列表</button>
+                <span class="label-with-tip">
+                  <label class="form-label" for="set-model-select">默认模型</label>
+                  <button
+                    type="button"
+                    id="tip-model"
+                    class="help-tip"
+                    aria-label="默认模型说明"
+                    data-tooltip="指定 Codex 执行任务时默认使用的模型。选择“跟随默认配置”将按环境变量或本地 config.toml 自动选择。"
+                  >?</button>
+                </span>
+                <button type="button" id="btn-refresh-models" class="btn-link">刷新列表</button>
               </div>
               <select id="set-model-select" class="input">
-                <option value="">继承本机 config.toml</option>
+                <option value="">跟随默认配置</option>
                 <option value="__custom__">自定义模型...</option>
               </select>
-              <input id="set-model-custom" type="text" class="input hidden" placeholder="输入自定义模型 slug" />
-              <div id="model-source-hint" class="field-hint"></div>
+              <input id="set-model-custom" type="text" class="input hidden" placeholder="输入模型标识（如 gpt-5.4）" />
             </div>
 
             <div class="form-row">
-              <label class="form-label" for="set-effort">默认推理强度 (Reasoning Effort)</label>
+              <span class="label-with-tip">
+                <label class="form-label" for="set-effort">推理强度</label>
+                <button
+                  type="button"
+                  class="help-tip"
+                  aria-label="推理强度说明"
+                  data-tooltip="控制 Codex 的思考深度。强度越高分析越细致，但耗时与资源消耗也会增加；选择“默认”则沿用所选模型的默认配置。"
+                >?</button>
+              </span>
               <select id="set-effort" class="input">
-                <option value="">继承默认</option>
+                <option value="">默认</option>
               </select>
             </div>
 
             <div class="form-row">
-              <label class="form-label" for="set-exec-mode">后台运行协作模式 (Execution Mode)</label>
+              <span class="label-with-tip">
+                <label class="form-label" for="set-exec-mode">后台执行模式</label>
+                <button
+                  type="button"
+                  class="help-tip"
+                  aria-label="后台执行模式说明"
+                  data-tooltip="任务转入后台运行后的协作方式：&#10;• 手动触发验收（推荐）：打开监控面板后即结束当前对话回合，等待期间不消耗额度；任务完成后由你点击验收继续。&#10;• 自动轮询监控：按设定间隔定时检查任务进度，发现异常或死循环时可自动中止，但每次轮询会消耗额度。"
+                >?</button>
+              </span>
               <select id="set-exec-mode" class="input">
-                <option value="">继承默认</option>
-                <option value="handoff">侧边栏托管 / 免轮询（最省 AGY 额度，推荐）</option>
-                <option value="poll">AGY 定时自动巡检 + 中途止损</option>
+                <option value="">默认</option>
+                <option value="handoff">手动触发验收（推荐）</option>
+                <option value="poll">自动轮询监控</option>
               </select>
-              <div class="field-hint">托管模式下 AGY 派发后打开侧边栏即结束回合（0 轮询额度消耗）；你在面板盯盘完成后点「让 Antigravity 验收」即可。</div>
             </div>
 
             <div class="form-grid-2">
               <div class="form-row">
-                <label class="form-label" for="set-sync-wait">首次同步转后台 (秒)</label>
+                <span class="label-with-tip">
+                  <label class="form-label" for="set-sync-wait">同步等待时间（秒）</label>
+                  <button
+                    type="button"
+                    class="help-tip"
+                    aria-label="同步等待时间说明"
+                    data-tooltip="派发任务后，同步等待 Codex 完成的最长时间（默认 30 秒，范围 0–600）。&#10;超时未完成将自动转入后台运行；填 0 表示立即转入后台。"
+                  >?</button>
+                </span>
                 <input id="set-sync-wait" type="number" min="0" max="600" class="input" placeholder="30" />
               </div>
               <div class="form-row">
-                <label class="form-label" for="set-poll-interval">AGY 巡检轮询周期 (秒, 10–300)</label>
+                <span class="label-with-tip">
+                  <label class="form-label" for="set-poll-interval">状态轮询间隔（秒）</label>
+                  <button
+                    type="button"
+                    class="help-tip"
+                    aria-label="状态轮询间隔说明"
+                    data-tooltip="仅在“自动轮询监控”模式下生效。&#10;设置定时检查后台任务状态的间隔时间（默认 60 秒，范围 10–300）。间隔越短响应越快，但消耗额度越多。"
+                  >?</button>
+                </span>
                 <input id="set-poll-interval" type="number" min="10" max="300" class="input" placeholder="60" />
               </div>
               <div class="form-row">
-                <label class="form-label" for="set-idle-timeout">无输出静默超时 (秒, 0=关闭)</label>
+                <span class="label-with-tip">
+                  <label class="form-label" for="set-idle-timeout">无输出超时（秒）</label>
+                  <button
+                    type="button"
+                    class="help-tip"
+                    aria-label="无输出超时说明"
+                    data-tooltip="Codex 连续无任何日志输出超过此时长后自动终止任务，防止命令卡死或阻塞（默认 300 秒，范围 0–1800）。&#10;填 0 表示关闭此检测。"
+                  >?</button>
+                </span>
                 <input id="set-idle-timeout" type="number" min="0" max="1800" class="input" placeholder="300" />
               </div>
               <div class="form-row">
-                <label class="form-label" for="set-hard-timeout">单轮总时长兜底 (秒, 0=不限)</label>
+                <span class="label-with-tip">
+                  <label class="form-label" for="set-hard-timeout">单轮最长耗时（秒）</label>
+                  <button
+                    type="button"
+                    class="help-tip"
+                    aria-label="单轮最长耗时说明"
+                    data-tooltip="单次任务允许运行的最长总时间，超时后强制终止进程并释放工作区锁（默认 1800 秒，范围 30–3600）。&#10;填 0 表示不限制。"
+                  >?</button>
+                </span>
                 <input id="set-hard-timeout" type="number" min="0" max="3600" class="input" placeholder="1800" />
               </div>
             </div>
 
             <div class="form-row">
-              <label class="form-label" for="set-max-tasks">每项目历史保留上限 (5–100)</label>
+              <span class="label-with-tip">
+                <label class="form-label" for="set-max-tasks">单项目历史上限</label>
+                <button
+                  type="button"
+                  class="help-tip"
+                  aria-label="单项目历史上限说明"
+                  data-tooltip="每个项目最多保留的任务历史条数（默认 30 条，范围 5–100）。&#10;超出上限时会自动清理最早的已完成记录，运行中的任务不受影响。"
+                >?</button>
+              </span>
               <input id="set-max-tasks" type="number" min="5" max="100" class="input" placeholder="30" />
             </div>
 
             <div class="form-row">
-              <label class="form-label" for="set-allowed-roots">允许的工作区白名单（每行一个绝对路径，留空仅启系统黑名单）</label>
-              <textarea id="set-allowed-roots" rows="3" class="input mono" placeholder="例如：&#10;D:\projects&#10;E:\learning project"></textarea>
+              <span class="label-with-tip">
+                <label class="form-label" for="set-allowed-roots">允许访问目录</label>
+                <button
+                  type="button"
+                  class="help-tip"
+                  aria-label="允许访问目录说明"
+                  data-tooltip="限制 Codex 仅可在指定目录及其子目录内执行任务，每行填写一个绝对路径。&#10;留空表示不启用白名单限制（系统关键目录及敏感凭证目录始终受保护禁止访问）。"
+                >?</button>
+              </span>
+              <textarea id="set-allowed-roots" rows="3" class="input mono" placeholder="每行一个绝对路径，留空不限制&#10;例如：D:\projects"></textarea>
             </div>
 
             <div class="form-actions">
@@ -253,11 +336,18 @@
           <hr class="divider" />
 
           <div class="storage-section">
-            <div class="storage-title">历史任务清理</div>
-            <div class="field-hint">超过每项目保留上限时会自动清理最旧已完成任务；也可以在这里手动批量清理（运行中的任务受保护不会被删除）。</div>
+            <span class="label-with-tip">
+              <span class="storage-title">历史记录管理</span>
+              <button
+                type="button"
+                class="help-tip"
+                aria-label="历史记录管理说明"
+                data-tooltip="可手动批量清理已结束的任务记录与日志文件；正在运行的任务受保护不会被删除。"
+              >?</button>
+            </span>
             <div class="storage-actions">
-              <button type="button" id="btn-settings-clear-failed" class="btn">清理失败 / 超时任务</button>
-              <button type="button" id="btn-settings-clear-all" class="btn btn-danger">清空全部非运行任务</button>
+              <button type="button" id="btn-settings-clear-failed" class="btn">清理失败与中断记录</button>
+              <button type="button" id="btn-settings-clear-all" class="btn btn-danger">清空全部历史记录</button>
             </div>
             <div id="settings-confirm" class="inline-confirm hidden">
               <span id="settings-confirm-text" class="confirm-text"></span>
@@ -271,6 +361,7 @@
       </section>
     </div>
   </div>
+  <div id="ui-tooltip" class="ui-tooltip hidden" role="tooltip"></div>
   <script>/*__INLINE_JS__*/</script>
 </body>
 </html>

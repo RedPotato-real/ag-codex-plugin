@@ -20,7 +20,6 @@ import {
 import {
   StateStore,
   type GlobalTaskIndexEntry,
-  type PersistedEvent,
   type TaskMeta,
   type TaskStatus,
 } from "./state-store.js";
@@ -64,11 +63,18 @@ export interface AppPollSnapshot {
   git_diff_stat: string | null;
   error_kind: string | null;
   log_path: string | null;
-  events: PersistedEvent[];
   active_round: ActiveRoundSnapshot | null;
   log_chunk: string;
   log_next_offset: number;
   log_total_bytes: number;
+}
+
+export interface FocusSummary {
+  active_count: number;
+  cwd: string | null;
+  task_id: string | null;
+  job_id: string | null;
+  status: "running" | TaskStatus | "idle";
 }
 
 export interface JobResponse {
@@ -633,6 +639,87 @@ export class JobManager {
     return { active_jobs: active, recent_tasks: recent };
   }
 
+  getFocusSummary(params: {
+    jobId?: string;
+    cwd?: string;
+    taskId?: string;
+  }): FocusSummary {
+    const activeCount = this.listActiveJobs(params.cwd).length;
+    let job: ActiveJob | undefined;
+    if (params.jobId) {
+      job = this.jobs.get(params.jobId);
+    }
+    if (!job && params.cwd && params.taskId) {
+      for (const candidate of this.jobs.values()) {
+        if (
+          candidate.taskId === params.taskId &&
+          normalizeForCompare(candidate.cwd) === normalizeForCompare(params.cwd)
+        ) {
+          job = candidate;
+        }
+      }
+    }
+    if (!job && !params.taskId) {
+      for (const candidate of this.jobs.values()) {
+        if (!candidate.finalResponse) {
+          if (!params.cwd || normalizeForCompare(candidate.cwd) === normalizeForCompare(params.cwd)) {
+            job = candidate;
+            break;
+          }
+        }
+      }
+    }
+
+    if (job) {
+      return {
+        active_count: activeCount,
+        cwd: job.cwd,
+        task_id: job.taskId,
+        job_id: job.jobId,
+        status: job.finalResponse ? job.finalResponse.status : "running",
+      };
+    }
+
+    let targetCwd = params.cwd;
+    let targetTaskId = params.taskId;
+    if (!targetTaskId) {
+      if (params.cwd) {
+        const recent = this.store.listTasks(params.cwd, 1)[0];
+        if (recent) {
+          targetCwd = params.cwd;
+          targetTaskId = recent.task_id;
+        }
+      } else {
+        const recent = this.store.listRecentTasks(1)[0];
+        if (recent) {
+          targetCwd = recent.cwd;
+          targetTaskId = recent.task_id;
+        }
+      }
+    }
+
+    if (targetCwd && targetTaskId) {
+      const meta = this.store.readMeta(targetCwd, targetTaskId);
+      if (meta) {
+        return {
+          active_count: activeCount,
+          cwd: meta.cwd,
+          task_id: meta.task_id,
+          job_id: meta.active_job_id,
+          status: meta.status,
+        };
+      }
+    }
+
+    return {
+      active_count: activeCount,
+      cwd: params.cwd ?? null,
+      task_id: params.taskId ?? null,
+      job_id: params.jobId ?? null,
+      status: "idle",
+    };
+  }
+
   pollForApp(params: {
     jobId?: string;
     cwd?: string;
@@ -684,7 +771,6 @@ export class JobManager {
         git_diff_stat: fin ? (fin.git_diff_stat ?? null) : null,
         error_kind: fin ? fin.error_kind : null,
         log_path: this.store.logPath(job.cwd, job.taskId),
-        events: job.handle.getStructuredEvents(80),
         active_round: fin
           ? null
           : {
@@ -734,7 +820,6 @@ export class JobManager {
           git_diff_stat: lastRound?.git_diff_stat ?? null,
           error_kind: lastRound?.error_kind ?? null,
           log_path: this.store.logPath(targetCwd, targetTaskId),
-          events: lastRound?.events ?? [],
           active_round: null,
           log_chunk: logChunk.chunk,
           log_next_offset: logChunk.next_offset,
@@ -760,7 +845,6 @@ export class JobManager {
       git_diff_stat: null,
       error_kind: null,
       log_path: null,
-      events: [],
       active_round: null,
       log_chunk: "",
       log_next_offset: 0,

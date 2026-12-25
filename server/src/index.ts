@@ -144,18 +144,11 @@ server.registerTool(
   async (input) => {
     try {
       const safeCwd = input.cwd ? validateDirectoryPath(input.cwd, manager.getEffectiveConfig(), "cwd") : undefined;
-      const dashboard = manager.getDashboard(safeCwd, 50);
-      const snapshot = manager.pollForApp({
+      const focus = manager.getFocusSummary({
         jobId: input.job_id,
         cwd: safeCwd,
         taskId: input.task_id,
-        logOffset: 0,
       });
-      const payload = {
-        active_jobs: dashboard.active_jobs,
-        recent_tasks: dashboard.recent_tasks,
-        snapshot,
-      };
       return {
         content: [
           {
@@ -163,16 +156,20 @@ server.registerTool(
             text: JSON.stringify(
               {
                 opened: true,
-                active_count: dashboard.active_jobs.length,
-                focused_task_id: snapshot.task_id,
-                focused_status: snapshot.status,
+                active_count: focus.active_count,
+                focused_task_id: focus.task_id,
+                focused_status: focus.status,
               },
               null,
               2
             ),
           },
         ],
-        structuredContent: payload,
+        structuredContent: {
+          cwd: focus.cwd,
+          task_id: focus.task_id,
+          job_id: focus.job_id,
+        },
       };
     } catch (err) {
       return handleError(err);
